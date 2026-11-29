@@ -279,6 +279,9 @@ fn volatile_rejections() {
     rejected("fn main() { let x = volatile 5; }", "`volatile *p`");
     // a wrong value type is reported by the ordinary assignment check
     rejected("fn main() { unsafe { let p = alloc(4, 4) as *mut i32; volatile *p = true; } }", "expected `i32`");
+    // Register 72 (Phase 14 M0): a generic pointee is judged per instantiation; a non-scalar one is rejected and named
+    rejected("struct P { a: i32 }\nfn peek<T>(p: *const T) -> T { unsafe { volatile *p } }\nfn main() { unsafe { let p = alloc(8, 8) as *mut P; let v = peek(p as *const P); println(v.a); } }", "in the instantiation");
+    rejected("struct P { a: i32 }\nfn poke<T>(p: *mut T, v: T) { unsafe { volatile *p = v; } }\nfn main() { unsafe { let p = alloc(8, 8) as *mut P; poke(p, P { a: 1 }); } }", "scalar types");
 }
 
 // ---------------------------------------------------------------- audit: no "Phase 13" in user-facing messages, banner
