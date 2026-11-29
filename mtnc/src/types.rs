@@ -2999,9 +2999,13 @@ impl TypeChecker {
                             *pointee,
                             Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::I128 | Ty::Isize | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::U128 | Ty::Usize | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char | Ty::RawPtr(..)
                         );
-                        if !scalar {
+                        // Register 72 (Phase 14 M0): a pointee that is still a generic parameter is judged after
+                        // monomorphisation (the final check sees the concrete instantiation).
+                        let deferred = !self.final_pass && match &*pointee { Ty::TypeParam(_) => true, Ty::Named(n) => self.cur_tparams.contains(n), _ => false };
+                        if !scalar && !deferred {
+                            let inst = if self.final_pass && ctx.contains('$') { format!(" (in the instantiation `{}`)", ctx) } else { String::new() };
                             self.errors.push(TypeError {
-                                message: format!("`volatile` works on scalar types (`bool`, `char`, integers, floats, raw pointers), not `{}`; read or write the fields or elements one by one (Document 23 §17.17)", pointee),
+                                message: format!("`volatile` works on scalar types (`bool`, `char`, integers, floats, raw pointers), not `{}`{}; read or write the fields or elements one by one (Document 23 §17.17)", pointee, inst),
                                 context: ctx.into(),
                             });
                         }

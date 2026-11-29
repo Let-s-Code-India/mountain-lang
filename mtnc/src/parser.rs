@@ -169,6 +169,15 @@ impl Parser {
         }
         self.error(format!("expected identifier, found {:?}", self.peek_kind()))
     }
+    /// A name that is being *declared* where Document 23 §17.18 forbids keywords (struct fields,
+    /// register 73): only a plain identifier is accepted, and a keyword gets a message that names it.
+    /// The keyword set is the lexer's own table (`Keyword::from_str`); there is no second list.
+    fn expect_decl_name(&mut self, what: &str) -> ParseResult<String> {
+        if let TokenKind::Keyword(k) = self.peek_kind().clone() {
+            return self.error(format!("`{}` is a keyword and cannot be a {} name; choose another name (Document 23 §17.18)", k.as_source_text(), what));
+        }
+        self.expect_ident()
+    }
     /// Some AST positions accept either a plain identifier OR a keyword
     /// being used as a name-like token (e.g. `Self`, or a keyword that's
     /// contextually a query-clause name). Used sparingly and only where
@@ -501,7 +510,7 @@ impl Parser {
         } else {
             Some(self.parse_block()?)
         };
-        Ok(FnDecl { is_async, name, generics, params, return_type, where_clause, body })
+        Ok(FnDecl { is_async, name, generics, params, return_type, where_clause, body, visibility: Visibility::Private })
     }
 
     fn parse_param(&mut self) -> ParseResult<Param> {
@@ -572,7 +581,7 @@ impl Parser {
             let mut fields = Vec::new();
             while !self.check_delim(Delim::RBrace) {
                 let visibility = self.parse_visibility()?;
-                let name = self.expect_word()?;
+                let name = self.expect_decl_name("field")?;
                 self.expect_delim(Delim::Colon)?;
                 let ty = self.parse_type()?;
                 fields.push(FieldDecl { visibility, name, ty });
@@ -622,6 +631,9 @@ impl Parser {
                 self.expect_delim(Delim::Semi)?;
                 items.push(TraitItem::AssocType(n));
             } else {
+                if self.check_kw(Keyword::Pub) {
+                    return self.error("a trait method has no visibility of its own: it is as visible as the trait (Document 15 §8.5)");
+                }
                 items.push(TraitItem::Fn(self.parse_fn_decl()?));
             }
         }
@@ -656,7 +668,10 @@ impl Parser {
                 self.expect_delim(Delim::Semi)?;
                 items.push(ImplItem::AssocType(n, ty));
             } else {
-                items.push(ImplItem::Fn(self.parse_fn_decl()?));
+                let visibility = self.parse_visibility()?;
+                let mut f = self.parse_fn_decl()?;
+                f.visibility = visibility;
+                items.push(ImplItem::Fn(f));
             }
         }
         self.expect_delim(Delim::RBrace)?;
@@ -681,28 +696,36 @@ impl Parser {
         let mut items = Vec::new();
         while self.eat_op(Op::ColonColon) {
             if self.eat_delim(Delim::LBrace) {
-                items.push(self.expect_word()?);
-                while self.eat_delim(Delim::Comma) {
-                    if self.check_delim(Delim::RBrace) { break; }
-                    items.push(self.expect_word()?);
+                loop {
+                    if self.check_delim(Delim::RBrace) && !items.is_empty() { break; }
+                    let name = self.expect_word()?;
+                    let alias = if self.eat_kw(Keyword::As) { Some(self.expect_word()?) } else { None };
+                    items.push(UseName { name, alias });
+                    if !self.eat_delim(Delim::Comma) { break; }
                 }
                 self.expect_delim(Delim::RBrace)?;
-                break;
+                self.expect_delim(Delim::Semi)?;
+                return Ok(UsePath { path, alias: None, items });
+            }
+            if self.check_op(Op::Star) {
+                return self.error("there is no glob import: list the names you need (`use a::b::{X, Y};`; Document 15 §8.4)");
             }
             path.push(self.expect_word()?);
         }
+        let alias = if self.eat_kw(Keyword::As) { Some(self.expect_word()?) } else { None };
         self.expect_delim(Delim::Semi)?;
-        Ok(UsePath { path, items })
+        Ok(UsePath { path, alias, items })
     }
 
-    fn parse_import_decl(&mut self) -> ParseResult<Vec<String>> {
+    fn parse_import_decl(&mut self) -> ParseResult<ImportDecl> {
         self.expect_kw(Keyword::Import)?;
-        let mut path = vec![self.expect_word()?];
-        while self.eat_op(Op::ColonColon) {
-            path.push(self.expect_word()?);
+        let name = self.expect_word()?;
+        if self.check_op(Op::ColonColon) {
+            return self.error("`import` names a package only (`import http_toolkit;`); reach its items with a path or `use` (Document 15 §8.6)");
         }
+        let alias = if self.eat_kw(Keyword::As) { Some(self.expect_word()?) } else { None };
         self.expect_delim(Delim::Semi)?;
-        Ok(path)
+        Ok(ImportDecl { name, alias })
     }
 
     fn parse_const_decl(&mut self) -> ParseResult<ConstDecl> {

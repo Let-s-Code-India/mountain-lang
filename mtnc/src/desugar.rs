@@ -820,6 +820,7 @@ impl Ctx<'_> {
                 return_type: Some(Type::Result(Box::new(ok_t), Box::new(err_t))),
                 where_clause: WhereClause::default(),
                 body: Some(try_block),
+                visibility: Visibility::Private,
             }),
             span: crate::token::Span { line: 0, col: 0 },
         });

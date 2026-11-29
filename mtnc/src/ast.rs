@@ -49,7 +49,7 @@ pub enum ItemKind {
     Impl(ImplDecl),
     Mod(ModDecl),
     Use(UsePath),
-    Import(Vec<String>),
+    Import(ImportDecl),
     Const(ConstDecl),
     Static(StaticDecl),
     TypeAlias(TypeAliasDecl),
@@ -112,6 +112,9 @@ pub struct FnDecl {
     /// `None` for a trait method signature with no default body
     /// (Document 23 §3's `trait_item ::= fn_sig ";"` alternative).
     pub body: Option<Block>,
+    /// Written `pub` / `pub(package)` before a method of an `impl` block (Document 15 §8.5); `Private`
+    /// everywhere else (an item's own visibility lives in `Item::visibility`, a trait method follows its trait).
+    pub visibility: Visibility,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -208,12 +211,28 @@ pub struct ModDecl {
     pub items: Vec<Item>,
 }
 
+/// `use a::b::Item;` (`path = [a, b, Item]`), `use a::b::Item as Other;` (`alias = Some(Other)`),
+/// `use a::b::{X, Y as Z};` (`path = [a, b]`, `items = [X, Y as Z]`). Document 23 §17.18.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsePath {
     pub path: Vec<String>,
-    /// `use a::b::{X, Y};` — empty when not present (plain `use a::b::X;`,
-    /// modeled as `path = [a,b,X]`, `items = []`).
-    pub items: Vec<String>,
+    /// `use path as Name;` (only on the plain form).
+    pub alias: Option<String>,
+    /// The names of a brace list; empty when there is none.
+    pub items: Vec<UseName>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UseName {
+    pub name: String,
+    pub alias: Option<String>,
+}
+
+/// `import name;` / `import name as other;` (Document 23 §17.18, Document 15 §8.6).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportDecl {
+    pub name: String,
+    pub alias: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
