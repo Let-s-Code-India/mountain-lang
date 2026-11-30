@@ -309,3 +309,104 @@ impl Token {
         Token { kind, span }
     }
 }
+
+/// The Document 3 category of a keyword (Document 3 "Category A" … "Category K"; `S` = the `self`/`Self`
+/// words of Document 7). The match is exhaustive, so a keyword added to the enum without a category does not
+/// compile. Used by the parser for the field-name rule of Document 23 §17.18 (Phase 14 ruling 2026-11-29).
+impl Keyword {
+    pub fn category(&self) -> char {
+        match self {
+            Keyword::Let | Keyword::Mut | Keyword::Const | Keyword::Static | Keyword::Fn | Keyword::Return
+            | Keyword::Struct | Keyword::Enum | Keyword::Trait | Keyword::Impl | Keyword::Type | Keyword::Mod
+            | Keyword::Use | Keyword::Pub | Keyword::Export | Keyword::Import => 'A',
+            Keyword::If | Keyword::Else | Keyword::Match | Keyword::Case | Keyword::Default | Keyword::Loop
+            | Keyword::While | Keyword::For | Keyword::In | Keyword::Break | Keyword::Continue | Keyword::Yield
+            | Keyword::Do => 'B',
+            Keyword::Own | Keyword::Borrow | Keyword::Ref | Keyword::Move | Keyword::Copy | Keyword::Clone
+            | Keyword::Drop | Keyword::Box | Keyword::Weak | Keyword::Unsafe | Keyword::Alloc | Keyword::Dealloc
+            | Keyword::Ptr => 'C',
+            Keyword::Async | Keyword::Await | Keyword::Spawn | Keyword::Thread | Keyword::Channel | Keyword::Send
+            | Keyword::Recv | Keyword::Select | Keyword::Mutex | Keyword::RwLock | Keyword::Atomic | Keyword::Spin
+            | Keyword::Join | Keyword::Sync | Keyword::Actor | Keyword::Message => 'D',
+            Keyword::Result | Keyword::Ok | Keyword::Err | Keyword::Option | Keyword::Some | Keyword::None
+            | Keyword::Try | Keyword::Catch | Keyword::Throw | Keyword::Panic | Keyword::Assert | Keyword::Ensure
+            | Keyword::Recover => 'E',
+            Keyword::Where | Keyword::Dyn | Keyword::Sized | Keyword::From | Keyword::Into | Keyword::As => 'F',
+            Keyword::Ui | Keyword::Component | Keyword::State | Keyword::Prop | Keyword::Render | Keyword::On
+            | Keyword::Bind | Keyword::Style | Keyword::Layout | Keyword::Mount | Keyword::Unmount => 'G',
+            Keyword::Table | Keyword::Query | Keyword::Index | Keyword::Insert | Keyword::Update | Keyword::Delete
+            | Keyword::Schema | Keyword::Transaction | Keyword::Commit | Keyword::Rollback => 'H',
+            Keyword::Server | Keyword::Client | Keyword::Listen | Keyword::Connect | Keyword::Socket
+            | Keyword::Stream | Keyword::Packet | Keyword::Broadcast | Keyword::Subscribe | Keyword::Publish => 'I',
+            Keyword::Tensor | Keyword::Matrix | Keyword::Vector | Keyword::Dataset | Keyword::Model | Keyword::Layer
+            | Keyword::Train | Keyword::Predict | Keyword::Gradient | Keyword::Epoch | Keyword::Batch => 'J',
+            Keyword::Asm | Keyword::Syscall | Keyword::Volatile | Keyword::Align | Keyword::Pack | Keyword::Extern
+            | Keyword::Abi => 'K',
+            Keyword::SelfValue | Keyword::SelfType => 'S',
+        }
+    }
+
+    /// Field-name rule (Document 23 §17.18, ruling 2026-11-29): the words of Document 3 Categories A–F and K
+    /// (and `self`/`Self`) may not be struct field names; the domain words of Categories G–J may.
+    pub fn forbidden_as_field_name(&self) -> bool {
+        matches!(self.category(), 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'K' | 'S')
+    }
+
+    /// Every keyword (kept complete by the test `every_keyword_is_listed_and_has_a_category`).
+    pub const ALL: &'static [Keyword] = &[
+        Keyword::Let, Keyword::Mut, Keyword::Const, Keyword::Static, Keyword::Fn, Keyword::Return, Keyword::Struct,
+        Keyword::Enum, Keyword::Trait, Keyword::Impl, Keyword::Type, Keyword::Mod, Keyword::Use, Keyword::Pub,
+        Keyword::Export, Keyword::Import, Keyword::If, Keyword::Else, Keyword::Match, Keyword::Case, Keyword::Default,
+        Keyword::Loop, Keyword::While, Keyword::For, Keyword::In, Keyword::Break, Keyword::Continue, Keyword::Yield,
+        Keyword::Do, Keyword::Own, Keyword::Borrow, Keyword::Ref, Keyword::Move, Keyword::Copy, Keyword::Clone,
+        Keyword::Drop, Keyword::Box, Keyword::Weak, Keyword::Unsafe, Keyword::Alloc, Keyword::Dealloc, Keyword::Ptr,
+        Keyword::Async, Keyword::Await, Keyword::Spawn, Keyword::Thread, Keyword::Channel, Keyword::Send,
+        Keyword::Recv, Keyword::Select, Keyword::Mutex, Keyword::RwLock, Keyword::Atomic, Keyword::Spin,
+        Keyword::Join, Keyword::Sync, Keyword::Actor, Keyword::Message, Keyword::Result, Keyword::Ok, Keyword::Err,
+        Keyword::Option, Keyword::Some, Keyword::None, Keyword::Try, Keyword::Catch, Keyword::Throw, Keyword::Panic,
+        Keyword::Assert, Keyword::Ensure, Keyword::Recover, Keyword::Where, Keyword::Dyn, Keyword::Sized,
+        Keyword::From, Keyword::Into, Keyword::As, Keyword::Ui, Keyword::Component, Keyword::State, Keyword::Prop,
+        Keyword::Render, Keyword::On, Keyword::Bind, Keyword::Style, Keyword::Layout, Keyword::Mount,
+        Keyword::Unmount, Keyword::Table, Keyword::Query, Keyword::Index, Keyword::Insert, Keyword::Update,
+        Keyword::Delete, Keyword::Schema, Keyword::Transaction, Keyword::Commit, Keyword::Rollback, Keyword::Server,
+        Keyword::Client, Keyword::Listen, Keyword::Connect, Keyword::Socket, Keyword::Stream, Keyword::Packet,
+        Keyword::Broadcast, Keyword::Subscribe, Keyword::Publish, Keyword::Tensor, Keyword::Matrix, Keyword::Vector,
+        Keyword::Dataset, Keyword::Model, Keyword::Layer, Keyword::Train, Keyword::Predict, Keyword::Gradient,
+        Keyword::Epoch, Keyword::Batch, Keyword::Asm, Keyword::Syscall, Keyword::Volatile, Keyword::Align,
+        Keyword::Pack, Keyword::Extern, Keyword::Abi, Keyword::SelfValue, Keyword::SelfType,
+    ];
+}
+
+#[cfg(test)]
+mod category_tests {
+    use super::*;
+
+    #[test]
+    fn every_keyword_is_listed_and_has_a_category() {
+        // every `"word" => Keyword::X` arm of `from_str` is in ALL, has a category, and round-trips
+        let src = include_str!("token.rs");
+        let start = src.find("std::option::Option::Some(match s {").unwrap();
+        let end = src[start..].find("_ => return std::option::Option::None").unwrap() + start;
+        let mut words = Vec::new();
+        let body = &src[start..end];
+        let mut rest = body;
+        while let Some(i) = rest.find("=> Keyword::") {
+            let before = &rest[..i];
+            let q2 = before.rfind('"').unwrap();
+            let q1 = before[..q2].rfind('"').unwrap();
+            words.push(before[q1 + 1..q2].to_string());
+            rest = &rest[i + 12..];
+        }
+        assert!(words.len() > 100, "{}", words.len());
+        for w in &words {
+            let k = Keyword::from_str(w).unwrap_or_else(|| panic!("`{}` is not a keyword", w));
+            assert!(Keyword::ALL.contains(&k), "`{}` missing from Keyword::ALL", w);
+            assert!("ABCDEFGHIJKS".contains(k.category()));
+        }
+        assert_eq!(Keyword::ALL.len(), words.len(), "Keyword::ALL and from_str differ in size");
+        let mut seen = std::collections::HashSet::new();
+        for k in Keyword::ALL {
+            assert!(seen.insert(*k), "{:?} listed twice", k);
+        }
+    }
+}

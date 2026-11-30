@@ -29,6 +29,8 @@ fn main() -> ExitCode {
         "check" => cmd_check(&args[2..]),
         "build" => cmd_build(&args[2..], false),
         "run" => cmd_build(&args[2..], true),
+        // hidden debug command (Phase 14 M1): prints the package model of a directory
+        "__package" => cmd_dump_package(&args[2..]),
         "--version" | "-V" => {
             println!("mtnc 1.0.0-dev (Phase 13 — atomics, locks, channels, select)");
             ExitCode::SUCCESS
@@ -236,4 +238,21 @@ fn find_mtn_files(root: &Path) -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+/// Hidden: `mtnc __package <dir>` loads the package in `<dir>` and prints its model (Phase 14 M1).
+fn cmd_dump_package(args: &[String]) -> ExitCode {
+    let root = PathBuf::from(args.first().map(|s| s.as_str()).unwrap_or("."));
+    match mtnc::package::load_package(&root) {
+        Ok(p) => {
+            print!("{}", p.dump());
+            ExitCode::SUCCESS
+        }
+        Err(errs) => {
+            for e in errs {
+                eprintln!("error: {}", e);
+            }
+            ExitCode::FAILURE
+        }
+    }
 }

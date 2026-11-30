@@ -174,7 +174,16 @@ impl Parser {
     /// The keyword set is the lexer's own table (`Keyword::from_str`); there is no second list.
     fn expect_decl_name(&mut self, what: &str) -> ParseResult<String> {
         if let TokenKind::Keyword(k) = self.peek_kind().clone() {
-            return self.error(format!("`{}` is a keyword and cannot be a {} name; choose another name (Document 23 §17.18)", k.as_source_text(), what));
+            if k.forbidden_as_field_name() {
+                // report once and carry on as if the name were fine, so no follow-up error appears
+                let span = self.here();
+                self.errors.push(ParseError {
+                    message: format!("`{}` is a keyword and cannot be a {} name; choose another name (Document 23 §17.18)", k.as_source_text(), what),
+                    span,
+                });
+            }
+            self.advance();
+            return Ok(k.as_source_text());
         }
         self.expect_ident()
     }
@@ -580,7 +589,8 @@ impl Parser {
             self.expect_delim(Delim::LBrace)?;
             let mut fields = Vec::new();
             while !self.check_delim(Delim::RBrace) {
-                let visibility = self.parse_visibility()?;
+                let pub_as_name = self.check_kw(Keyword::Pub) && matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(TokenKind::Delim(Delim::Colon)));
+                let visibility = if pub_as_name { Visibility::Private } else { self.parse_visibility()? };
                 let name = self.expect_decl_name("field")?;
                 self.expect_delim(Delim::Colon)?;
                 let ty = self.parse_type()?;
