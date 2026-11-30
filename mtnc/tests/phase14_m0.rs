@@ -108,21 +108,76 @@ fn r72_ir_of_a_generic_volatile_access_is_volatile() {
 
 // ---------------------------------------------------------------- register 73
 
+/// Document 3 Categories A–F and K, plus `self`/`Self` (ruling 2026-11-29): rejected as field names.
+const REJECTED_FIELD_WORDS: &[&str] = &[
+    // A
+    "let", "mut", "const", "static", "fn", "return", "struct", "enum", "trait", "impl", "type", "mod", "use", "pub", "export", "import",
+    // B
+    "if", "else", "match", "case", "default", "loop", "while", "for", "in", "break", "continue", "yield", "do",
+    // C
+    "own", "borrow", "ref", "move", "copy", "clone", "drop", "box", "weak", "unsafe", "alloc", "dealloc", "ptr",
+    // D
+    "async", "await", "spawn", "thread", "channel", "send", "recv", "select", "mutex", "rwlock", "atomic", "spin", "join", "sync", "actor", "message",
+    // E
+    "Result", "Ok", "Err", "Option", "Some", "None", "try", "catch", "throw", "panic", "assert", "ensure", "recover",
+    // F
+    "where", "dyn", "sized", "from", "into", "as",
+    // K
+    "asm", "syscall", "volatile", "align", "pack", "extern", "abi",
+    // self
+    "self", "Self",
+];
+
+/// Categories G–J: ordinary field names (they only mean something inside their own forms).
+const ALLOWED_FIELD_WORDS: &[&str] = &[
+    "ui", "component", "state", "prop", "render", "on", "bind", "style", "layout", "mount", "unmount",
+    "table", "query", "index", "insert", "update", "delete", "schema", "transaction", "commit", "rollback",
+    "server", "client", "listen", "connect", "socket", "stream", "packet", "broadcast", "subscribe", "publish",
+    "tensor", "matrix", "vector", "dataset", "model", "layer", "train", "predict", "gradient", "epoch", "batch",
+];
+
 #[test]
-fn r73_ordinary_field_names_are_accepted() {
-    run("struct S { x: i32, name: String, count: u8, value: i64 }\nfn main() { let s = S { x: 1, name: \"a\", count: 2, value: 3 }; println(s.x); println(s.count); println(s.value); }\n", "1\n2\n3\n");
+fn r73_every_rejected_keyword_is_rejected_once_by_check_and_build() {
+    for kw in REJECTED_FIELD_WORDS {
+        let src = format!("struct S {{ {}: i32 }}\nfn main() {{ }}\n", kw);
+        rejected(&src, &format!("`{}` is a keyword and cannot be a field name", kw));
+        // exactly one error: no confusing follow-up
+        let chk = mtnc().arg("check").arg(write_src(&src)).output().unwrap();
+        let all = out_of(&chk);
+        assert_eq!(all.matches("cannot be a field name").count(), 1, "{}: {}", kw, all);
+        assert!(!all.contains("expected identifier"), "{}: {}", kw, all);
+    }
+    // later fields and generic structs are checked as well
+    rejected("struct S { a: i32, volatile: i32, b: i32 }\nfn main() { }\n", "cannot be a field name");
+    rejected("struct S<T> { align: T }\nfn main() { }\n", "cannot be a field name");
+    accepted_by_check("struct S(i32, i32);\nfn main() { }\n");
 }
 
 #[test]
-fn r73_keyword_field_names_are_rejected_by_check_and_build() {
-    for kw in ["volatile", "align", "index", "table", "type", "match", "fn", "let", "mod", "use", "state", "query", "self", "Some", "async"] {
-        let src = format!("struct S {{ {}: i32 }}\nfn main() {{ }}\n", kw);
-        rejected(&src, &format!("`{}` is a keyword and cannot be a field name", kw));
+fn r73_every_domain_word_works_as_a_field_name_end_to_end() {
+    // one struct per word: literal, read through `.`, assignment, compound assignment
+    for w in ALLOWED_FIELD_WORDS {
+        let src = format!(
+            "struct S {{ a: i32, {w}: i32, z: i32 }}\nfn main() {{\n    let mut s = S {{ a: 1, {w}: 2, z: 3 }};\n    s.{w} = s.{w} + 10;\n    s.{w} += 5;\n    println(s.a);\n    println(s.{w});\n    println(s.z);\n}}\n",
+            w = w
+        );
+        run(&src, "1\n17\n3\n");
     }
-    // the second and later fields are checked as well; tuple-style struct has no names
-    rejected("struct S { a: i32, volatile: i32 }\nfn main() { }\n", "cannot be a field name");
-    rejected("struct S<T> { align: T }\nfn main() { }\n", "cannot be a field name");
-    accepted_by_check("struct S(i32, i32);\nfn main() { }\n");
+}
+
+#[test]
+fn r73_domain_words_do_not_confuse_the_item_parser() {
+    run(
+        "struct Conn { state: i32, index: i64, message_count: i32, server: i32, table: i32, ui: i32, query: i32 }\nfn total(borrow c: Conn) -> i64 { c.state as i64 + c.index + c.server as i64 + c.table as i64 + c.ui as i64 + c.query as i64 }\nfn main() { let c = Conn { state: 1, index: 2, message_count: 0, server: 3, table: 4, ui: 5, query: 6 }; println(total(borrow c)); }\n",
+        "21\n",
+    );
+    // a tuple of such structs through a function and a method
+    run("struct P { state: i32, table: i32 }\nimpl P { fn sum(borrow self) -> i32 { self.state + self.table } }\nfn main() { let p = P { state: 20, table: 22 }; println(p.sum()); }\n", "42\n");
+}
+
+#[test]
+fn r73_ordinary_field_names_are_accepted() {
+    run("struct S { x: i32, name: String, count: u8, value: i64 }\nfn main() { let s = S { x: 1, name: \"a\", count: 2, value: 3 }; println(s.x); println(s.count); println(s.value); }\n", "1\n2\n3\n");
 }
 
 // ---------------------------------------------------------------- parser groundwork (Document 23 §17.18)
