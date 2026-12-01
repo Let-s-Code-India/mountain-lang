@@ -1,0 +1,7 @@
+use store::stock::{names, Stock};
+
+pub fn summary(s: borrow Stock) {
+    println("items, newest first:");
+    let n = names(borrow s.head);
+    println(n);
+}

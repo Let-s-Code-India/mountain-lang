@@ -1,0 +1,13 @@
+// A small package: three modules, heap data (Strings, a Box-linked list) and Drop, to be run under valgrind.
+use report::summary;
+use store::item::Item;
+use store::stock::{add, total, Stock};
+
+fn main() {
+    let mut s: Stock = Stock::empty();
+    s = add(s, Item::make(String::from("bolt"), 10));
+    s = add(s, Item::make(String::from("nut"), 25));
+    s = add(s, Item::make(String::from("washer"), 7));
+    println(total(borrow s));
+    summary(borrow s);
+}
