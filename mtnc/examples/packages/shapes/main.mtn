@@ -1,0 +1,17 @@
+// Trait objects, closures and generics spread over modules; every shape is a heap allocation.
+use shapes::circle::Circle;
+use shapes::square::Square;
+use shapes::Shape;
+use util::{apply, Pair};
+
+fn area(s: Box<dyn Shape>) -> i32 { s.area() }
+
+fn main() {
+    println(area(Box::new(Circle { r: 3 })));
+    println(area(Box::new(Square { side: 4 })));
+    let p = Pair { first: String::from("left"), second: String::from("right") };
+    let q = p.swap();
+    println(q.first);
+    println(q.second);
+    println(apply(5, |x: i32| x * x));
+}
