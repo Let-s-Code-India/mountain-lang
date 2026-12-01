@@ -66,6 +66,9 @@ fn valid_manifest_from_doc15_examples() {
     let g = m.dependencies.iter().find(|d| d.name == "gitdep").unwrap();
     assert!(matches!(&g.source, DepSource::Git { reference: GitRef::Tag(t), .. } if t == "v1"));
     let c = m.dependencies.iter().find(|d| d.name == "checked").unwrap();
+    // `version` with `git` is allowed (ruling 2026-11-30)
+    let m2 = package::parse_manifest("[package]\nname = \"a\"\nversion = \"1.0.0\"\n[dependencies]\nx = { git = \"https://e.org/x.git\", tag = \"v1\", version = \"1.2.0\" }\n").unwrap();
+    assert!(matches!(&m2.dependencies[0].source, DepSource::Git { req: Some(r), .. } if r.to_string() == ">=1.2.0, <2.0.0"));
     assert!(matches!(&c.source, DepSource::Path { req: Some(_), .. }));
 }
 
@@ -111,7 +114,7 @@ fn exact_error_texts() {
         ("[package]\nname = \"a\"\nversion = 1\n", "mountain.toml:3:11: `version` in [package] must be a string, found an integer"),
         ("[package]\nname = \"A\"\nversion = \"1.0.0\"\n", "mountain.toml:2:8: `A` is not a valid package name: it must start with a lowercase ASCII letter"),
         ("[package]\nname = \"a b\"\nversion = \"1.0.0\"\n", "mountain.toml:2:8: `a b` is not a valid package name: ` ` is not allowed; use lowercase ASCII letters, digits, `-` and `_`"),
-        ("[package]\nname = \"std\"\nversion = \"1.0.0\"\n", "mountain.toml:2:8: the package name `std` is not allowed: `std` is reserved for the standard library; choose another name"),
+        ("[package]\nname = \"std\"\nversion = \"1.0.0\"\n", "mountain.toml:2:8: the package name `std` is not allowed: reserved name: `std` is the standard library; choose another name"),
         ("[package]\nname = \"a\"\nversion = \"1.0.0\"\nedition = \"2021\"\n", "mountain.toml:4:11: unsupported edition \"2021\"; the only edition is \"2026\""),
         ("[package]\nname = \"a\"\nversion = \"1.0.0\"\ncolour = \"x\"\n", "mountain.toml:4:1: unknown key `colour` in [package]; the keys are name, version, authors, edition"),
         ("[package]\nname = \"a\"\nversion = \"1.0.0\"\n[build]\n", "mountain.toml:4:1: unknown table [build]; the tables are [package], [dependencies], [targets]"),
@@ -124,7 +127,7 @@ fn exact_error_texts() {
         ("[package]\nname = \"a\"\nversion = \"1.0.0\"\n[dependencies]\nx = { path = \"p\", colour = 1 }\n", "mountain.toml:5:19: unknown key `colour` in the dependency `x`; the keys are path, version, git, rev, tag, branch"),
         ("[package]\nname = \"a\"\nversion = \"1.0.0\"\n[dependencies]\nx = { git = \"g\", tag = \"a\", branch = \"b\" }\n", "mountain.toml:5:29: the dependency `x` has `tag` and `branch`; use only one of `rev`, `tag`, `branch`"),
         ("[package]\nname = \"a\"\nversion = \"1.0.0\"\n[dependencies]\nx = { path = \"\" }\n", "mountain.toml:5:14: `path` of the dependency `x` is empty"),
-        ("[package]\nname = \"a\"\nversion = \"1.0.0\"\n[dependencies]\nstd = \"1.0.0\"\n", "mountain.toml:5:1: the dependency name `std` is not allowed: `std` is reserved for the standard library"),
+        ("[package]\nname = \"a\"\nversion = \"1.0.0\"\n[dependencies]\nstd = \"1.0.0\"\n", "mountain.toml:5:1: the dependency name `std` is not allowed: reserved name: `std` is the standard library"),
         ("[package]\nname = \"a\"\nversion = \"1.0.0\"\n[dependencies]\nBad = \"1.0.0\"\n", "mountain.toml:5:1: bad dependency name: `Bad` is not a valid package name: it must start with a lowercase ASCII letter"),
         ("[package]\nname = \"a\"\nversion = \"1.0.0\"\n[dependencies]\nx = 5\n", "mountain.toml:5:5: the dependency `x` must be a version string or an inline table, found an integer"),
         ("[package]\nname = \"a\"\nversion = \"1.0.0\"\n[dependencies]\na = { path = \"..\" }\n", "mountain.toml:5:1: the package `a` lists itself as a dependency"),
@@ -132,7 +135,7 @@ fn exact_error_texts() {
         ("[package]\nname = \"a\"\nversion = \"1.0.0\"\nversion = \"1.0.1\"\n", "mountain.toml:4:1: duplicate key `version` (first defined on line 3)"),
         ("[package]\nname = \"a\"\n[package]\n", "mountain.toml:3:1: the table `[package]` is defined twice (first on line 1); merge the two"),
         ("[package]\nname = \"a\nversion = \"1.0.0\"\n", "mountain.toml:2:8: this string is never closed (missing `\"` before the end of the line)"),
-        ("[dependencies]\nx = { git = \"g\", version = \"1.0.0\" }\n[package]\nname = \"a\"\nversion = \"1.0.0\"\n", "mountain.toml:2:18: `version` cannot be combined with `git` (Document 15 §8.7 allows it only with `path`); pin the dependency with `rev`, `tag` or `branch`"),
+        ("[dependencies]\nx = { git = \"g\", version = \"1.x\" }\n[package]\nname = \"a\"\nversion = \"1.0.0\"\n", "mountain.toml:2:28: bad version requirement for `x`: `1.x`: wildcards are not supported; write a version such as 1.2.0"),
     ];
     assert!(cases.len() >= 15);
     for (text, want) in cases {
@@ -156,8 +159,10 @@ fn reserved_and_keyword_names() {
         let text = format!("[package]\nname = \"ok\"\nversion = \"1.0.0\"\n[dependencies]\n{} = \"1.0.0\"\n", bad);
         assert!(package::parse_manifest(&text).is_err(), "{}", bad);
     }
-    // keywords of the domain categories are fine as package names (like `server`)
-    assert!(package::parse_manifest("[package]\nname = \"server\"\nversion = \"1.0.0\"\n").is_ok());
+    // only syntax keywords are rejected (ruling 2026-11-30); `server`, `message`, `default` are fine as package names
+    for ok in ["server", "message", "default", "align"] {
+        assert!(package::parse_manifest(&format!("[package]\nname = \"{}\"\nversion = \"1.0.0\"\n", ok)).is_ok(), "{}", ok);
+    }
     assert!(package::parse_manifest("[package]\nname = \"match\"\nversion = \"1.0.0\"\n").is_err());
 }
 
@@ -286,9 +291,9 @@ fn module_name_validation() {
     assert!(e.contains("Foo.mtn` cannot be a module: module names are lowercase ASCII letters, digits and `_`, not starting with a digit (Document 15 §8.1); rename it to `foo.mtn`"), "{}", e);
     assert!(e.contains("my-mod.mtn` cannot be a module"), "{}", e);
     assert!(e.contains("9lives.mtn` cannot be a module"), "{}", e);
-    assert!(e.contains("std.mtn` cannot be a module: `std` is reserved for the standard library; rename it (Document 15 §8.4)"), "{}", e);
-    assert!(e.contains("thread.mtn` cannot be a module: `thread` is a compiler-known name"), "{}", e);
-    assert!(e.contains("match.mtn` cannot be a module: `match` is a keyword"), "{}", e);
+    assert!(e.contains("std.mtn` cannot be a module: reserved name: `std` is the standard library; rename it (Document 15 §8.4)"), "{}", e);
+    assert!(e.contains("thread.mtn` cannot be a module: reserved name: `thread` is a compiler-known name"), "{}", e);
+    assert!(e.contains("match.mtn` cannot be a module: reserved name: `match` is a keyword"), "{}", e);
     assert!(e.contains("the directory") && e.contains("Bad Dir` cannot be a module"), "{}", e);
     assert!(e.contains("ünï.mtn` cannot be a module"), "{}", e);
     assert!(!e.contains("ok_name"), "{}", e);

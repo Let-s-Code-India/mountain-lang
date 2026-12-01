@@ -5,7 +5,6 @@
 //! input lexes.
 
 use mtnc::lexer::tokenize;
-use mtnc::manifest::Manifest;
 use mtnc::token::TokenKind;
 
 #[test]
@@ -81,7 +80,12 @@ edition = "2026"
 native = true
 wasm = true
 "#;
-    let manifest = Manifest::parse(toml_src).expect("manifest should parse");
-    assert_eq!(manifest.get_str("package", "name"), Some("example-app"));
-    assert_eq!(manifest.get_bool("targets", "wasm"), Some(true));
+    // the legacy Phase 1 reader (src/manifest.rs) was replaced by `package::parse_manifest` in Phase 14 M2;
+    // this test keeps its behaviours: name, targets, and the document's own example parses
+    let manifest = mtnc::package::parse_manifest(toml_src).expect("manifest should parse");
+    assert_eq!(manifest.name, "example-app");
+    assert!(manifest.wasm);
+    assert!(manifest.native);
+    assert_eq!(manifest.edition.as_deref(), Some("2026"));
+    assert_eq!(manifest.authors, vec!["Someone".to_string()]);
 }

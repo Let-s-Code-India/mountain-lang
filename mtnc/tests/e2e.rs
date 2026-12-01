@@ -494,7 +494,8 @@ fn check_subcommand_runs_the_whole_front_end() {
 fn unsupported_features_give_clear_codegen_errors_not_crashes() {
     let cases = [
         // `spawn` and `await` are supported since Phase 12, everything of Phase 13 since its M6; the remaining gates name a later phase
-        ("mod m { fn f() {} }\nfn main() {}\n", "Phase 14"),
+        // (`mod`/`use` are supported since Phase 14 M2; `import` of an unknown package is an error naming mountain.toml)
+        ("import foo;\nfn main() {}\n", "mountain.toml"),
         ("server S { listen(80); }\nfn main() {}\n", "Phase 17"),
     ];
     for (src, needle) in cases {

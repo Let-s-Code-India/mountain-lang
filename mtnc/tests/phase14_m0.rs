@@ -108,33 +108,63 @@ fn r72_ir_of_a_generic_volatile_access_is_volatile() {
 
 // ---------------------------------------------------------------- register 73
 
-/// Document 3 Categories A–F and K, plus `self`/`Self` (ruling 2026-11-29): rejected as field names.
+/// The syntax keywords (ruling 2026-11-30, Document 23 §17.18): rejected as field, package, dependency and
+/// module names. 61 words: A (16) + B (12, `default` is not among them) + C (5) + D (5) + E (13) + F (4) +
+/// K (4) + `self`/`Self` (2).
 const REJECTED_FIELD_WORDS: &[&str] = &[
     // A
     "let", "mut", "const", "static", "fn", "return", "struct", "enum", "trait", "impl", "type", "mod", "use", "pub", "export", "import",
     // B
-    "if", "else", "match", "case", "default", "loop", "while", "for", "in", "break", "continue", "yield", "do",
+    "if", "else", "match", "case", "loop", "while", "for", "in", "break", "continue", "yield", "do",
     // C
-    "own", "borrow", "ref", "move", "copy", "clone", "drop", "box", "weak", "unsafe", "alloc", "dealloc", "ptr",
+    "own", "borrow", "ref", "move", "unsafe",
     // D
-    "async", "await", "spawn", "thread", "channel", "send", "recv", "select", "mutex", "rwlock", "atomic", "spin", "join", "sync", "actor", "message",
+    "async", "await", "spawn", "select", "actor",
     // E
     "Result", "Ok", "Err", "Option", "Some", "None", "try", "catch", "throw", "panic", "assert", "ensure", "recover",
     // F
-    "where", "dyn", "sized", "from", "into", "as",
+    "where", "dyn", "sized", "as",
     // K
-    "asm", "syscall", "volatile", "align", "pack", "extern", "abi",
+    "asm", "syscall", "volatile", "extern",
     // self
     "self", "Self",
 ];
 
-/// Categories G–J: ordinary field names (they only mean something inside their own forms).
+/// Every other keyword: allowed as a field name (67 words; the lexer has 128 keywords).
 const ALLOWED_FIELD_WORDS: &[&str] = &[
+    // C
+    "copy", "clone", "drop", "box", "weak", "alloc", "dealloc", "ptr",
+    // D
+    "thread", "channel", "send", "recv", "mutex", "rwlock", "atomic", "spin", "join", "sync", "message",
+    // F
+    "default", "from", "into",
+    // G
     "ui", "component", "state", "prop", "render", "on", "bind", "style", "layout", "mount", "unmount",
+    // H
     "table", "query", "index", "insert", "update", "delete", "schema", "transaction", "commit", "rollback",
+    // I
     "server", "client", "listen", "connect", "socket", "stream", "packet", "broadcast", "subscribe", "publish",
+    // J
     "tensor", "matrix", "vector", "dataset", "model", "layer", "train", "predict", "gradient", "epoch", "batch",
+    // K
+    "align", "pack", "abi",
 ];
+
+#[test]
+fn r73_lists_cover_every_lexer_keyword_exactly_once() {
+    use mtnc::token::Keyword;
+    let mut all: Vec<String> = REJECTED_FIELD_WORDS.iter().chain(ALLOWED_FIELD_WORDS).map(|s| s.to_string()).collect();
+    all.sort();
+    let n = all.len();
+    all.dedup();
+    assert_eq!(all.len(), n, "a word is in both lists");
+    assert_eq!(n, Keyword::ALL.len());
+    for k in Keyword::ALL {
+        let w = k.as_source_text();
+        assert_eq!(REJECTED_FIELD_WORDS.contains(&w.as_str()), k.is_syntax_keyword(), "{}", w);
+        assert!(REJECTED_FIELD_WORDS.contains(&w.as_str()) || ALLOWED_FIELD_WORDS.contains(&w.as_str()), "{}", w);
+    }
+}
 
 #[test]
 fn r73_every_rejected_keyword_is_rejected_once_by_check_and_build() {
@@ -149,19 +179,20 @@ fn r73_every_rejected_keyword_is_rejected_once_by_check_and_build() {
     }
     // later fields and generic structs are checked as well
     rejected("struct S { a: i32, volatile: i32, b: i32 }\nfn main() { }\n", "cannot be a field name");
-    rejected("struct S<T> { align: T }\nfn main() { }\n", "cannot be a field name");
+    rejected("struct S<T> { extern: T }\nfn main() { }\n", "cannot be a field name");
     accepted_by_check("struct S(i32, i32);\nfn main() { }\n");
 }
 
 #[test]
-fn r73_every_domain_word_works_as_a_field_name_end_to_end() {
-    // one struct per word: literal, read through `.`, assignment, compound assignment
+fn r73_every_allowed_word_works_as_a_field_name_end_to_end() {
+    // per word: struct literal, read through `.`, assignment, compound assignment, a pattern that binds
+    // the field, and a method named like the field
     for w in ALLOWED_FIELD_WORDS {
         let src = format!(
-            "struct S {{ a: i32, {w}: i32, z: i32 }}\nfn main() {{\n    let mut s = S {{ a: 1, {w}: 2, z: 3 }};\n    s.{w} = s.{w} + 10;\n    s.{w} += 5;\n    println(s.a);\n    println(s.{w});\n    println(s.z);\n}}\n",
+            "struct S {{ a: i32, {w}: i32, z: i32 }}\nimpl S {{ fn {w}(borrow self) -> i32 {{ self.{w} * 2 }} }}\nfn main() {{\n    let mut s = S {{ a: 1, {w}: 2, z: 3 }};\n    s.{w} = s.{w} + 10;\n    s.{w} += 5;\n    println(s.a);\n    println(s.{w});\n    println(s.z);\n    println(s.{w}());\n    let t = (s.{w}, 4);\n    let (x, y) = t;\n    println(x + y);\n    match s.{w} {{ 17 => println(1), _ => println(0) }}\n}}\n",
             w = w
         );
-        run(&src, "1\n17\n3\n");
+        run(&src, "1\n17\n3\n34\n21\n1\n");
     }
 }
 
