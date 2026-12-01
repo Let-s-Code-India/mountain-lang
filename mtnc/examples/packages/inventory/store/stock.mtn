@@ -1,0 +1,25 @@
+use store::item::Item;
+
+pub struct Node { pub item: Item, pub next: Option<Box<Node>> }
+pub struct Stock { pub head: Option<Box<Node>> }
+
+impl Stock {
+    pub fn empty() -> Stock { Stock { head: None } }
+}
+
+pub fn add(s: Stock, item: Item) -> Stock {
+    Stock { head: Some(Box::new(Node { item: item, next: s.head })) }
+}
+
+fn sum(n: borrow Option<Box<Node>>) -> i32 {
+    match n { Some(b) => b.item.qty + sum(borrow b.next), None => 0 }
+}
+
+pub fn total(s: borrow Stock) -> i32 { sum(borrow s.head) }
+
+pub fn names(n: borrow Option<Box<Node>>) -> i32 {
+    match n {
+        Some(b) => { println(b.item.name); 1 + names(borrow b.next) }
+        None => 0,
+    }
+}

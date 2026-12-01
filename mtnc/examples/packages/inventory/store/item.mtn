@@ -1,1 +1,9 @@
+pub struct Item { pub name: String, pub qty: i32 }
 
+impl Item {
+    pub fn make(name: String, qty: i32) -> Item { Item { name: name, qty: qty } }
+}
+
+impl Drop for Item {
+    fn drop(borrow mut self) { print("drop item "); println(self.name); }
+}
