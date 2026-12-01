@@ -1,1 +1,5 @@
+use shapes::Shape;
 
+pub struct Circle { pub r: i32 }
+
+impl Shape for Circle { fn area(borrow self) -> i32 { 3 * self.r * self.r } }
