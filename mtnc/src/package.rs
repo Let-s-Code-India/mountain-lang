@@ -8,27 +8,18 @@ use crate::toml::{self, Entry, Spanned, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Names that no module (file, directory, inline `mod`) and no imported package may use (Document 15 §8.4).
-/// `std` plus the compiler-known names. PROVISIONAL list for M1: M2 replaces it with the set collected
-/// from the compiler's own tables (`PROGRESS.md` lists it).
-pub const COMPILER_KNOWN_NAMES: &[&str] = &[
-    "std", "print", "println", "eprint", "eprintln", "thread", "Atomic", "Ordering", "channel", "Box", "Rc", "Arc", "Weak",
-    "Mutex", "RwLock", "Spinlock", "Option", "Result", "Some", "None", "Ok", "Err", "String", "Vec", "Future", "Generator",
-    "JoinHandle", "ActorRef", "Allocator", "Drop", "join", "yieldNow", "sleepMs", "pinToCore", "sizeOf", "alignOf",
-    "alloc", "dealloc", "copy", "copyNonOverlapping", "dropInPlace", "panic", "assert", "ensure", "drop", "select",
-];
 
 /// Why a word may not be a module or package name, if it may not.
 pub fn reserved_reason(name: &str) -> Option<String> {
     if name == "std" {
-        return Some("`std` is reserved for the standard library".to_string());
+        return Some("reserved name: `std` is the standard library".to_string());
     }
-    if COMPILER_KNOWN_NAMES.contains(&name) {
-        return Some(format!("`{}` is a compiler-known name", name));
+    if crate::known::is_compiler_known(name) {
+        return Some(format!("reserved name: `{}` is a compiler-known name", name));
     }
     if let Some(k) = Keyword::from_str(name) {
-        if k.forbidden_as_field_name() {
-            return Some(format!("`{}` is a keyword", name));
+        if k.is_syntax_keyword() {
+            return Some(format!("reserved name: `{}` is a keyword", name));
         }
     }
     None
@@ -62,7 +53,7 @@ pub enum DepSource {
     /// `name = "1.2.0"` (no registry exists yet; resolving it is an error in M4).
     Registry { req: VersionReq },
     Path { path: String, req: Option<VersionReq> },
-    Git { url: String, reference: GitRef },
+    Git { url: String, reference: GitRef, req: Option<VersionReq> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -343,6 +334,25 @@ fn dep_table(v: &mut V, dep: &Entry, entries: &[Entry]) -> Option<DepSource> {
             }
         }
     };
+    // `version` (with `path` or `git`) is an optional requirement, checked against the package's own manifest
+    // when it is found (ruling 2026-11-30)
+    let parse_req = |v: &mut V, good: &mut bool| -> Option<VersionReq> {
+        let x = find("version")?;
+        match string(v, x) {
+            None => {
+                *good = false;
+                None
+            }
+            Some(s) => match VersionReq::parse(&s) {
+                Ok(r) => Some(r),
+                Err(m) => {
+                    v.at(x.value.line, x.value.col, format!("bad version requirement for `{}`: {}", dep.key, m));
+                    *good = false;
+                    None
+                }
+            },
+        }
+    };
     if let Some(p) = path {
         for k in ["rev", "tag", "branch"] {
             if let Some(x) = find(k) {
@@ -357,33 +367,14 @@ fn dep_table(v: &mut V, dep: &Entry, entries: &[Entry]) -> Option<DepSource> {
                 good = false;
             }
         }
-        let req = match find("version") {
-            None => None,
-            Some(x) => match string(v, x) {
-                None => {
-                    good = false;
-                    None
-                }
-                Some(s) => match VersionReq::parse(&s) {
-                    Ok(r) => Some(r),
-                    Err(m) => {
-                        v.at(x.value.line, x.value.col, format!("bad version requirement for `{}`: {}", dep.key, m));
-                        good = false;
-                        None
-                    }
-                },
-            },
-        };
+        let req = parse_req(v, &mut good);
         return match (good, pv) {
             (true, Some(path)) => Some(DepSource::Path { path, req }),
             _ => None,
         };
     }
     let g = git.unwrap();
-    if let Some(x) = find("version") {
-        v.at(x.key_line, x.key_col, format!("`version` cannot be combined with `git` (Document 15 §8.7 allows it only with `path`); pin the dependency with `rev`, `tag` or `branch`"));
-        good = false;
-    }
+    let git_req = parse_req(v, &mut good);
     let url = string(v, g);
     if let Some(u) = &url {
         if u.starts_with('-') || u.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -423,7 +414,7 @@ fn dep_table(v: &mut V, dep: &Entry, entries: &[Entry]) -> Option<DepSource> {
         }
     }
     match (good, url) {
-        (true, Some(url)) => Some(DepSource::Git { url, reference }),
+        (true, Some(url)) => Some(DepSource::Git { url, reference, req: git_req }),
         _ => None,
     }
 }
@@ -668,14 +659,17 @@ impl Package {
                 DepSource::Registry { req } => format!("registry {}", req),
                 DepSource::Path { path, req: None } => format!("path {}", path),
                 DepSource::Path { path, req: Some(r) } => format!("path {} (needs {})", path, r),
-                DepSource::Git { url, reference } => {
+                DepSource::Git { url, reference, req } => {
                     let r = match reference {
                         GitRef::Default => "default branch".to_string(),
                         GitRef::Rev(x) => format!("rev {}", x),
                         GitRef::Tag(x) => format!("tag {}", x),
                         GitRef::Branch(x) => format!("branch {}", x),
                     };
-                    format!("git {} ({})", url, r)
+                    match req {
+                        None => format!("git {} ({})", url, r),
+                        Some(q) => format!("git {} ({}) (needs {})", url, r, q),
+                    }
                 }
             };
             s.push_str(&format!("  {} as {} : {}\n", d.name, d.ident, src));

@@ -312,14 +312,14 @@ impl Token {
 
 /// The Document 3 category of a keyword (Document 3 "Category A" … "Category K"; `S` = the `self`/`Self`
 /// words of Document 7). The match is exhaustive, so a keyword added to the enum without a category does not
-/// compile. Used by the parser for the field-name rule of Document 23 §17.18 (Phase 14 ruling 2026-11-29).
+/// compile. Documentation only; the field-name rule is `is_syntax_keyword` below.
 impl Keyword {
     pub fn category(&self) -> char {
         match self {
             Keyword::Let | Keyword::Mut | Keyword::Const | Keyword::Static | Keyword::Fn | Keyword::Return
             | Keyword::Struct | Keyword::Enum | Keyword::Trait | Keyword::Impl | Keyword::Type | Keyword::Mod
             | Keyword::Use | Keyword::Pub | Keyword::Export | Keyword::Import => 'A',
-            Keyword::If | Keyword::Else | Keyword::Match | Keyword::Case | Keyword::Default | Keyword::Loop
+            Keyword::If | Keyword::Else | Keyword::Match | Keyword::Case | Keyword::Loop
             | Keyword::While | Keyword::For | Keyword::In | Keyword::Break | Keyword::Continue | Keyword::Yield
             | Keyword::Do => 'B',
             Keyword::Own | Keyword::Borrow | Keyword::Ref | Keyword::Move | Keyword::Copy | Keyword::Clone
@@ -331,7 +331,8 @@ impl Keyword {
             Keyword::Result | Keyword::Ok | Keyword::Err | Keyword::Option | Keyword::Some | Keyword::None
             | Keyword::Try | Keyword::Catch | Keyword::Throw | Keyword::Panic | Keyword::Assert | Keyword::Ensure
             | Keyword::Recover => 'E',
-            Keyword::Where | Keyword::Dyn | Keyword::Sized | Keyword::From | Keyword::Into | Keyword::As => 'F',
+            Keyword::Where | Keyword::Dyn | Keyword::Sized | Keyword::Default | Keyword::From | Keyword::Into
+            | Keyword::As => 'F',
             Keyword::Ui | Keyword::Component | Keyword::State | Keyword::Prop | Keyword::Render | Keyword::On
             | Keyword::Bind | Keyword::Style | Keyword::Layout | Keyword::Mount | Keyword::Unmount => 'G',
             Keyword::Table | Keyword::Query | Keyword::Index | Keyword::Insert | Keyword::Update | Keyword::Delete
@@ -346,10 +347,49 @@ impl Keyword {
         }
     }
 
-    /// Field-name rule (Document 23 §17.18, ruling 2026-11-29): the words of Document 3 Categories A–F and K
-    /// (and `self`/`Self`) may not be struct field names; the domain words of Categories G–J may.
-    pub fn forbidden_as_field_name(&self) -> bool {
-        matches!(self.category(), 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'K' | 'S')
+    /// Syntax keywords (Document 23 §17.18, ruling of 2026-11-30): the words that start an item, a statement
+    /// or an expression, or are a structural marker. They may not be struct field names, nor package,
+    /// dependency or module names. One flag per keyword: the match is exhaustive, so a keyword added to the
+    /// enum without a decision does not compile.
+    pub fn is_syntax_keyword(&self) -> bool {
+        match self {
+            // Category A
+            Keyword::Let | Keyword::Mut | Keyword::Const | Keyword::Static | Keyword::Fn | Keyword::Return
+            | Keyword::Struct | Keyword::Enum | Keyword::Trait | Keyword::Impl | Keyword::Type | Keyword::Mod
+            | Keyword::Use | Keyword::Pub | Keyword::Export | Keyword::Import => true,
+            // Category B (`default` is Category F in Document 3 and is allowed)
+            Keyword::If | Keyword::Else | Keyword::Match | Keyword::Case | Keyword::Loop | Keyword::While
+            | Keyword::For | Keyword::In | Keyword::Break | Keyword::Continue | Keyword::Yield | Keyword::Do => true,
+            // Category C: only `own borrow ref move unsafe`
+            Keyword::Own | Keyword::Borrow | Keyword::Ref | Keyword::Move | Keyword::Unsafe => true,
+            Keyword::Copy | Keyword::Clone | Keyword::Drop | Keyword::Box | Keyword::Weak | Keyword::Alloc
+            | Keyword::Dealloc | Keyword::Ptr => false,
+            // Category D: only `async await spawn select actor`
+            Keyword::Async | Keyword::Await | Keyword::Spawn | Keyword::Select | Keyword::Actor => true,
+            Keyword::Thread | Keyword::Channel | Keyword::Send | Keyword::Recv | Keyword::Mutex | Keyword::RwLock
+            | Keyword::Atomic | Keyword::Spin | Keyword::Join | Keyword::Sync | Keyword::Message => false,
+            // Category E, entirely
+            Keyword::Result | Keyword::Ok | Keyword::Err | Keyword::Option | Keyword::Some | Keyword::None
+            | Keyword::Try | Keyword::Catch | Keyword::Throw | Keyword::Panic | Keyword::Assert | Keyword::Ensure
+            | Keyword::Recover => true,
+            // Category F: only `where dyn sized as`
+            Keyword::Where | Keyword::Dyn | Keyword::Sized | Keyword::As => true,
+            Keyword::Default | Keyword::From | Keyword::Into => false,
+            // Categories G, H, I, J: all allowed
+            Keyword::Ui | Keyword::Component | Keyword::State | Keyword::Prop | Keyword::Render | Keyword::On
+            | Keyword::Bind | Keyword::Style | Keyword::Layout | Keyword::Mount | Keyword::Unmount
+            | Keyword::Table | Keyword::Query | Keyword::Index | Keyword::Insert | Keyword::Update | Keyword::Delete
+            | Keyword::Schema | Keyword::Transaction | Keyword::Commit | Keyword::Rollback
+            | Keyword::Server | Keyword::Client | Keyword::Listen | Keyword::Connect | Keyword::Socket
+            | Keyword::Stream | Keyword::Packet | Keyword::Broadcast | Keyword::Subscribe | Keyword::Publish
+            | Keyword::Tensor | Keyword::Matrix | Keyword::Vector | Keyword::Dataset | Keyword::Model
+            | Keyword::Layer | Keyword::Train | Keyword::Predict | Keyword::Gradient | Keyword::Epoch
+            | Keyword::Batch => false,
+            // Category K: `asm syscall volatile extern` are syntax keywords; `align pack abi` are allowed
+            Keyword::Asm | Keyword::Syscall | Keyword::Volatile | Keyword::Extern => true,
+            Keyword::Align | Keyword::Pack | Keyword::Abi => false,
+            Keyword::SelfValue | Keyword::SelfType => true,
+        }
     }
 
     /// Every keyword (kept complete by the test `every_keyword_is_listed_and_has_a_category`).
@@ -402,6 +442,7 @@ mod category_tests {
             let k = Keyword::from_str(w).unwrap_or_else(|| panic!("`{}` is not a keyword", w));
             assert!(Keyword::ALL.contains(&k), "`{}` missing from Keyword::ALL", w);
             assert!("ABCDEFGHIJKS".contains(k.category()));
+            let _ = k.is_syntax_keyword();
         }
         assert_eq!(Keyword::ALL.len(), words.len(), "Keyword::ALL and from_str differ in size");
         let mut seen = std::collections::HashSet::new();

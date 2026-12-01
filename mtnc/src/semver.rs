@@ -2,8 +2,8 @@
 //!
 //! `MAJOR.MINOR.PATCH`, numeric comparison, no pre-release or build tags in 1.0.
 //! Requirement forms (comma-separated parts, all of which must hold):
-//! * `1.2.0` (caret default): `>=1.2.0, <2.0.0`; for `0.x.y` it is `>=0.x.y, <0.(x+1).0` (§8.8, literally —
-//!   this also holds for `0.0.y`, which therefore means `>=0.0.y, <0.1.0`)
+//! * `1.2.0` (caret default): `>=1.2.0, <2.0.0`; for `0.x.y` (x > 0) it is `>=0.x.y, <0.(x+1).0`, and for `0.0.y`
+//!   it is `>=0.0.y, <0.0.(y+1)` (Cargo's rule; ruling 2026-11-30)
 //! * `=1.2.0` exact, `>=1.2`, `>1.2`, `<=1.2`, `<1.2` comparisons
 //! A version with fewer than three numbers (`2.0`, `1`) is padded with zeros.
 
@@ -151,10 +151,13 @@ impl VersionReq {
                 None => {
                     // caret default (§8.8)
                     comparators.push(Comparator { op: Op::Ge, version: v });
+                    // Cargo's rule (ruling 2026-11-30): the left-most non-zero part is the one that may not change
                     let upper = if v.major > 0 {
                         Version::new(v.major + 1, 0, 0)
-                    } else {
+                    } else if v.minor > 0 {
                         Version::new(0, v.minor + 1, 0)
+                    } else {
+                        Version::new(0, 0, v.patch + 1)
                     };
                     comparators.push(Comparator { op: Op::Lt, version: upper });
                 }
@@ -252,9 +255,9 @@ mod tests {
             ("0.3.1", "0.3.0", false),
             ("0.3.1", "0.4.0", false),
             ("0.3.1", "1.0.0", false),
-            // 0.0.y (literal §8.8: >=0.0.y, <0.1.0)
+            // 0.0.y (Cargo: >=0.0.y, <0.0.(y+1))
             ("0.0.3", "0.0.3", true),
-            ("0.0.3", "0.0.4", true),
+            ("0.0.3", "0.0.4", false),
             ("0.0.3", "0.0.2", false),
             ("0.0.3", "0.1.0", false),
             ("0.0.0", "0.0.0", true),

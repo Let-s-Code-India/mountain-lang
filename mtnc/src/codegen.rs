@@ -998,7 +998,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                         errors.push(format!("internal error: generic type alias `{}` reached code generation without being expanded", a.name));
                     }
                 }
-                ItemKind::Mod(_) | ItemKind::Use(_) | ItemKind::Import(_) => errors.push("modules / `use` / `import` are not yet supported by codegen — Phase 14".into()),
+                // `mod` / `use` / `import` are removed by the name-resolution pass (Phase 14 M2)
+                ItemKind::Mod(_) | ItemKind::Use(_) | ItemKind::Import(_) => errors.push("internal error: a `mod`/`use`/`import` item reached code generation".into()),
                 ItemKind::Table(_) | ItemKind::Index(_) | ItemKind::Schema(_) => errors.push("`table`/`index`/`schema` are not yet supported by codegen — Phase 18".into()),
                 ItemKind::Ui(_) | ItemKind::Component(_) => errors.push("`ui`/`component` are not yet supported by codegen — Phase 19".into()),
                 ItemKind::Server(_) => errors.push("`server` is not yet supported by codegen — Phase 17".into()),

@@ -77,16 +77,108 @@ fn inject_prelude(program: &mut crate::ast::Program) {
     program.items = items;
 }
 
-pub fn check_source(src: &str) -> Result<Checked, Vec<String>> {
+/// A parsed and name-resolved program: one flat `Program` (Document 17 §10.12) plus what is needed to
+/// demangle and locate diagnostics.
+pub struct Unit {
+    pub program: Program,
+    pub wants_async: bool,
+    pub info: crate::resolve::ResolveInfo,
+}
+
+fn lex_and_parse(src: &str, file: Option<&str>) -> Result<(Program, bool), Vec<String>> {
     let (tokens, lex_errs) = lexer::tokenize(src);
+    let at = |e: String| -> String {
+        match file {
+            Some(f) => e.replacen(" --> ", &format!(" --> {}:", f), 1),
+            None => e,
+        }
+    };
     if !lex_errs.is_empty() {
-        return Err(lex_errs.iter().map(|d| d.to_string()).collect());
+        return Err(lex_errs.iter().map(|d| at(d.to_string())).collect());
     }
-    let wants_async_leaves = tokens.iter().any(|t| matches!(&t.kind, crate::token::TokenKind::Ident(n) if n == "yieldNow" || n == "sleepMs"));
-    let (mut program, parse_errs) = parse_program(tokens);
+    let wants_async = tokens.iter().any(|t| matches!(&t.kind, crate::token::TokenKind::Ident(n) if n == "yieldNow" || n == "sleepMs"));
+    let (program, parse_errs) = parse_program(tokens);
     if !parse_errs.is_empty() {
-        return Err(parse_errs.iter().map(|e| format!("error: {} --> {}", e.message, e.span)).collect());
+        return Err(parse_errs.iter().map(|e| at(format!("error: {} --> {}", e.message, e.span))).collect());
     }
+    Ok((program, wants_async))
+}
+
+/// A loose `.mtn` file: a package with one root module.
+pub fn load_single(src: &str) -> Result<Unit, Vec<String>> {
+    let (program, wants_async) = lex_and_parse(src, None)?;
+    let r = crate::resolve::resolve_single(program, "", Vec::new())?;
+    Ok(Unit { program: r.program, wants_async, info: r.info })
+}
+
+/// A package directory (already discovered by `package::load_package`): every module file is parsed, then
+/// the name-resolution pass builds the flat program. All errors of all files are returned together.
+pub fn load_package_unit(pkg: &crate::package::Package) -> Result<Unit, Vec<String>> {
+    use crate::package::PackageKind;
+    // temporary gate, removed in M4 (dependencies are built there)
+    if !pkg.manifest.dependencies.is_empty() {
+        let names: Vec<String> = pkg.manifest.dependencies.iter().map(|d| format!("`{}`", d.name)).collect();
+        return Err(vec![format!("error: the package `{}` lists dependencies in `[dependencies]` ({}): not yet supported by codegen — Phase 14 (dependencies are built in milestone M4)", pkg.manifest.name, names.join(", "))]);
+    }
+    let mut sources = Vec::new();
+    let mut errors = Vec::new();
+    let mut wants_async = false;
+    let mut files: Vec<(Vec<String>, Option<String>)> = vec![(Vec::new(), Some(pkg.root_file.clone()))];
+    for m in &pkg.modules {
+        files.push((m.path.clone(), m.file.clone()));
+    }
+    for (path, file) in files {
+        let items = match &file {
+            None => Vec::new(),
+            Some(f) => {
+                let full = pkg.root.join(f);
+                match std::fs::read_to_string(&full) {
+                    Err(e) => {
+                        errors.push(format!("error: could not read {}: {}", f, e));
+                        continue;
+                    }
+                    Ok(src) => match lex_and_parse(&src, Some(f)) {
+                        Ok((p, wa)) => {
+                            wants_async |= wa;
+                            p.items
+                        }
+                        Err(mut e) => {
+                            errors.append(&mut e);
+                            continue;
+                        }
+                    },
+                }
+            }
+        };
+        sources.push(crate::resolve::ModuleSource { path, file, items });
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let deps: Vec<String> = pkg.manifest.dependencies.iter().map(|d| d.ident.clone()).collect();
+    let r = crate::resolve::resolve(sources, crate::resolve::Options { single_file: false, dependencies: deps })?;
+    // a binary package needs `fn main` in its root module
+    if pkg.kind == PackageKind::Binary {
+        let has_main = r.program.items.iter().any(|i| matches!(&i.kind, crate::ast::ItemKind::Fn(f) if f.name == "main"));
+        if !has_main {
+            return Err(vec![format!("error: the binary package `{}` has no `fn main` in {} (a binary package starts at `fn main` of its root module; Document 15 §8.2)", pkg.manifest.name, pkg.root_file)]);
+        }
+    }
+    Ok(Unit { program: r.program, wants_async, info: r.info })
+}
+
+pub fn check_source(src: &str) -> Result<Checked, Vec<String>> {
+    check_unit(load_single(src)?)
+}
+
+/// Type and borrow checks of a resolved unit. Every diagnostic is demangled; for a package it also names
+/// the file and the module path.
+pub fn check_unit(unit: Unit) -> Result<Checked, Vec<String>> {
+    let info = unit.info.clone();
+    check_parsed(unit.program, unit.wants_async).map_err(|es| es.iter().map(|e| info.annotate(e)).collect())
+}
+
+fn check_parsed(mut program: Program, wants_async_leaves: bool) -> Result<Checked, Vec<String>> {
     let drop_errors = crate::dropcheck::check(&program);
     if !drop_errors.is_empty() {
         return Err(drop_errors);
@@ -200,8 +292,13 @@ fn recheck(program: &Program, what: &str) -> Result<TypeChecker, Vec<String>> {
 
 /// Front end + desugaring + IR generation, then `f` is given the finished
 /// (verified) module. Everything LLVM-related lives inside this call.
-fn with_module<T>(src: &str, opts: &Options, f: impl FnOnce(&inkwell::module::Module, &TargetMachine) -> Result<T, Vec<String>>) -> Result<T, Vec<String>> {
-    let Checked { mut program, tc } = check_source(src)?;
+fn with_module<T>(unit: Unit, opts: &Options, f: impl FnOnce(&inkwell::module::Module, &TargetMachine) -> Result<T, Vec<String>>) -> Result<T, Vec<String>> {
+    // later stages talk about mangled names too
+    with_module_inner(unit, opts, f).map_err(|es| es.iter().map(|e| crate::resolve::demangle(e)).collect())
+}
+
+fn with_module_inner<T>(unit: Unit, opts: &Options, f: impl FnOnce(&inkwell::module::Module, &TargetMachine) -> Result<T, Vec<String>>) -> Result<T, Vec<String>> {
+    let Checked { mut program, tc } = check_unit(unit)?;
     let mut tc = tc;
     // Lowering passes that rewrite the AST; after each, the program is checked
     // again (the synthesized code is ordinary source, and the typed table is
@@ -240,14 +337,22 @@ fn has_coroutines(m: &inkwell::module::Module) -> bool {
 
 /// The textual LLVM IR of `src` (used by tests and `mtnc build --emit-ir`).
 pub fn emit_ir(src: &str, opts: &Options) -> Result<String, Vec<String>> {
-    with_module(src, opts, |m, _| Ok(m.print_to_string().to_string()))
+    emit_ir_unit(load_single(src)?, opts)
+}
+
+pub fn emit_ir_unit(unit: Unit, opts: &Options) -> Result<String, Vec<String>> {
+    with_module(unit, opts, |m, _| Ok(m.print_to_string().to_string()))
 }
 
 /// Compiles `src` to a native executable at `out` (object file + system `cc`).
 /// No file is written unless every stage succeeds.
 pub fn build_executable(src: &str, out: &Path, opts: &Options) -> Result<(), Vec<String>> {
+    build_executable_unit(load_single(src)?, out, opts)
+}
+
+pub fn build_executable_unit(unit: Unit, out: &Path, opts: &Options) -> Result<(), Vec<String>> {
     let obj = out.with_extension("o");
-    let uses_rt = with_module(src, opts, |m, tm| {
+    let uses_rt = with_module(unit, opts, |m, tm| {
         // tasks/threads start the runtime (`__mtn_rt_init`); locks alone only need its lock section linked in
         let uses_rt = m.get_function("__mtn_rt_init").is_some() || m.get_functions().any(|f| f.get_name().to_string_lossy().starts_with("__mtn_lock_") || f.get_name().to_string_lossy().starts_with("__mtn_chan_"));
         // generators are LLVM coroutines: the coroutine passes must run even without optimization

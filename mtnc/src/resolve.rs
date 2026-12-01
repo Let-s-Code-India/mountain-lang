@@ -1,0 +1,1500 @@
+//! Name resolution (Document 15 §8.4, Document 17 §10.12; Phase 14 M2).
+//!
+//! Position in the pipeline: after **all** files of a package are parsed, before the drop check, the prelude
+//! injection and the type checker. The input is one `ModuleSource` per file module; the output is ONE flat
+//! `Program` in which every item has a unique, deterministic name, so every later pass sees an ordinary
+//! single-file program.
+//!
+//! Data structures
+//! * `Module` (the *module tree*): path, file, parent, inline flag, `children` (sub-modules, file or inline),
+//!   `defs` (the *scope table* of the module: item name -> `DefId`) and `imports` (the module's `use` entries,
+//!   each resolved lazily with a state so that cycles are detected).
+//! * `Def`: one per declared item: its module, file, name, kind, written visibility and mangled name. This is
+//!   the per-item memory of "which module / which file".
+//! * `ResolveInfo`: what outlives the pass (module path -> file) so diagnostics of the later passes can be
+//!   demangled and annotated with file and module.
+//!
+//! Mangling (Document 15 §8.14): an item of the root module keeps its name; an item of module `a::bc` named
+//! `f` becomes `f_M1a2bc` (`_M`, then every module segment as `<length><segment>`). The scheme is injective
+//! (the length prefix makes the segments unambiguous, and a user item name may not contain `_M<digit>`), it
+//! contains only letters, digits and `_` (so it never collides with a derived name, which uses `$` or a `__`
+//! prefix), and it keeps the first character of the item name (some later passes look at the case of the
+//! first letter to recognise constructors).
+
+use crate::ast::*;
+use crate::desugar::{block_children, expr_children, Child};
+use crate::known;
+use crate::token::{Keyword, Span};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub type DefId = usize;
+
+/// One file module of the input (`path` empty = the root module).
+pub struct ModuleSource {
+    pub path: Vec<String>,
+    /// File name as shown in diagnostics (`None` for a directory that is a pure namespace).
+    pub file: Option<String>,
+    pub items: Vec<Item>,
+}
+
+pub struct Options {
+    /// A loose `.mtn` file: one root module, and a `use` of an unknown module gets the "create a mountain.toml" hint.
+    pub single_file: bool,
+    /// The identifiers of the packages listed in `[dependencies]` (an `import` of one is gated until M4).
+    pub dependencies: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Def(DefId),
+    Module(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportState {
+    Pending,
+    Resolving,
+    Done(Target),
+    Failed,
+}
+
+struct Import {
+    segs: Vec<String>,
+    name: String,
+    #[allow(dead_code)]
+    vis: Visibility,
+    span: Span,
+    state: ImportState,
+}
+
+pub struct Module {
+    pub path: Vec<String>,
+    pub file: Option<String>,
+    pub parent: Option<usize>,
+    pub inline: bool,
+    pub children: BTreeMap<String, usize>,
+    pub defs: BTreeMap<String, DefId>,
+    imports: Vec<Import>,
+    /// Written visibility of an inline `mod` (recorded for M3).
+    pub vis: Visibility,
+}
+
+pub struct Def {
+    pub module: usize,
+    pub name: String,
+    pub kind: &'static str,
+    pub vis: Visibility,
+    pub mangled: String,
+    pub span: Span,
+}
+
+/// What stays after the pass: enough to demangle and to locate messages of later passes.
+#[derive(Debug, Clone, Default)]
+pub struct ResolveInfo {
+    pub single_file: bool,
+    /// module path -> file (an inline module reports the file of its enclosing file module)
+    pub files: BTreeMap<Vec<String>, Option<String>>,
+}
+
+pub struct Resolved {
+    pub program: Program,
+    pub info: ResolveInfo,
+}
+
+// ------------------------------------------------------------------------------------------------ mangling
+
+pub fn mangle(module_path: &[String], name: &str) -> String {
+    if module_path.is_empty() {
+        return name.to_string();
+    }
+    let mut s = String::with_capacity(name.len() + 8);
+    s.push_str(name);
+    s.push_str("_M");
+    for seg in module_path {
+        s.push_str(&seg.len().to_string());
+        s.push_str(seg);
+    }
+    s
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Parses a mangled name at the start of `s` (which begins at the item name). Returns
+/// (item name, module path, bytes consumed) if `s` starts with one.
+fn parse_mangled(s: &str) -> Option<(String, Vec<String>, usize)> {
+    let b = s.as_bytes();
+    // the item name runs up to the first `_M<digit>`
+    let mut i = 0;
+    let name_end = loop {
+        if i + 2 >= b.len() {
+            return None;
+        }
+        if b[i] == b'_' && b[i + 1] == b'M' && b[i + 2].is_ascii_digit() {
+            break i;
+        }
+        if !is_ident_char(b[i] as char) {
+            return None;
+        }
+        i += 1;
+    };
+    if name_end == 0 {
+        return None;
+    }
+    let mut pos = name_end + 2;
+    let mut segs: Vec<String> = Vec::new();
+    loop {
+        let mut j = pos;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j == pos {
+            break;
+        }
+        let n: usize = match s[pos..j].parse() {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if n == 0 || j + n > b.len() {
+            break;
+        }
+        let seg = &s[j..j + n];
+        if !crate::package::valid_module_name(seg) {
+            break;
+        }
+        segs.push(seg.to_string());
+        pos = j + n;
+    }
+    if segs.is_empty() {
+        return None;
+    }
+    Some((s[..name_end].to_string(), segs, pos))
+}
+
+/// Replaces every mangled name in `text` by its source form (`helper_M7network` -> `network::helper`).
+pub fn demangle(text: &str) -> String {
+    if !text.contains("_M") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut k = 0;
+    while k < chars.len() {
+        let (bi, c) = chars[k];
+        // a mangled name starts at an identifier start that is not preceded by an identifier character
+        let prev_is_ident = k > 0 && is_ident_char(chars[k - 1].1);
+        if !prev_is_ident && (c.is_ascii_alphabetic() || c == '_') {
+            if let Some((name, segs, used)) = parse_mangled(&text[bi..]) {
+                out.push_str(&segs.join("::"));
+                out.push_str("::");
+                out.push_str(&name);
+                // skip `used` bytes
+                let end = bi + used;
+                while k < chars.len() && chars[k].0 < end {
+                    k += 1;
+                }
+                continue;
+            }
+        }
+        out.push(c);
+        k += 1;
+    }
+    out
+}
+
+/// The module path encoded in the first mangled name found in `text` (an item name or a diagnostic's context).
+pub fn module_of_text(text: &str) -> Option<Vec<String>> {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i + 2 < b.len() {
+        if b[i] == b'_' && b[i + 1] == b'M' && b[i + 2].is_ascii_digit() {
+            // find the start of the identifier
+            let mut s = i;
+            while s > 0 && is_ident_char(b[s - 1] as char) {
+                s -= 1;
+            }
+            if let Some((_, segs, _)) = parse_mangled(&text[s..]) {
+                return Some(segs);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+impl ResolveInfo {
+    /// The file and module path of a diagnostic whose context (function name) is `ctx`.
+    pub fn locate(&self, ctx: &str) -> (Option<String>, Vec<String>) {
+        let path = module_of_text(ctx).unwrap_or_default();
+        let file = self.files.get(&path).cloned().flatten().or_else(|| self.files.get(&Vec::new()).cloned().flatten());
+        (file, path)
+    }
+
+    /// Demangles one diagnostic and, for a package, adds `--> file (module a::b)` to type and borrow errors.
+    pub fn annotate(&self, msg: &str) -> String {
+        let shown = demangle(msg);
+        if self.single_file {
+            return shown;
+        }
+        for prefix in ["type error in `", "borrow error in `"] {
+            if let Some(rest) = msg.strip_prefix(prefix) {
+                if let Some(end) = rest.find("`:") {
+                    let (file, path) = self.locate(&rest[..end]);
+                    let module = if path.is_empty() { "root module".to_string() } else { format!("module {}", path.join("::")) };
+                    return match file {
+                        Some(f) => format!("{}\n  --> {} ({})", shown, f, module),
+                        None => format!("{}\n  --> ({})", shown, module),
+                    };
+                }
+            }
+        }
+        shown
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ the resolver
+
+struct Resolver {
+    modules: Vec<Module>,
+    defs: Vec<Def>,
+    by_path: BTreeMap<Vec<String>, usize>,
+    errors: Vec<String>,
+    single: bool,
+    deps: Vec<String>,
+    // walking state
+    cur_mod: usize,
+    cur_span: Span,
+    cur_item: String,
+    generics: Vec<HashSet<String>>,
+    locals: Vec<HashSet<String>>,
+    nested: Vec<HashSet<String>>,
+    resolving_stack: Vec<(usize, usize)>,
+    /// items kept per module (after `mod`/`use`/`import` are removed)
+    kept: HashMap<usize, Vec<Item>>,
+}
+
+fn kind_of(k: &ItemKind) -> Option<(&'static str, &str)> {
+    Some(match k {
+        ItemKind::Fn(d) => ("function", &d.name),
+        ItemKind::Struct(d) => ("struct", &d.name),
+        ItemKind::Enum(d) => ("enum", &d.name),
+        ItemKind::Trait(d) => ("trait", &d.name),
+        ItemKind::Const(d) => ("constant", &d.name),
+        ItemKind::Static(d) => ("static", &d.name),
+        ItemKind::TypeAlias(d) => ("type alias", &d.name),
+        ItemKind::Actor(d) => ("actor", &d.name),
+        ItemKind::Table(d) => ("table", &d.name),
+        ItemKind::Ui(d) => ("ui", &d.name),
+        ItemKind::Component(d) => ("component", &d.name),
+        ItemKind::Server(d) => ("server", &d.name),
+        ItemKind::Schema(d) => ("schema", &d.name),
+        ItemKind::Index(d) => ("index", &d.name),
+        _ => return None,
+    })
+}
+
+fn set_name(k: &mut ItemKind, new: String) {
+    match k {
+        ItemKind::Fn(d) => d.name = new,
+        ItemKind::Struct(d) => d.name = new,
+        ItemKind::Enum(d) => d.name = new,
+        ItemKind::Trait(d) => d.name = new,
+        ItemKind::Const(d) => d.name = new,
+        ItemKind::Static(d) => d.name = new,
+        ItemKind::TypeAlias(d) => d.name = new,
+        ItemKind::Actor(d) => d.name = new,
+        ItemKind::Table(d) => d.name = new,
+        ItemKind::Ui(d) => d.name = new,
+        ItemKind::Component(d) => d.name = new,
+        ItemKind::Server(d) => d.name = new,
+        ItemKind::Schema(d) => d.name = new,
+        ItemKind::Index(d) => d.name = new,
+        _ => {}
+    }
+}
+
+fn contains_mangle_marker(name: &str) -> bool {
+    let b = name.as_bytes();
+    (0..b.len().saturating_sub(2)).any(|i| b[i] == b'_' && b[i + 1] == b'M' && b[i + 2].is_ascii_digit())
+}
+
+fn path_text(segs: &[String]) -> String {
+    segs.join("::")
+}
+
+impl Resolver {
+    fn new(single: bool, deps: Vec<String>) -> Resolver {
+        Resolver {
+            modules: Vec::new(),
+            defs: Vec::new(),
+            by_path: BTreeMap::new(),
+            errors: Vec::new(),
+            single,
+            deps,
+            cur_mod: 0,
+            cur_span: Span { line: 0, col: 0 },
+            cur_item: String::new(),
+            generics: Vec::new(),
+            locals: Vec::new(),
+            nested: Vec::new(),
+            resolving_stack: Vec::new(),
+            kept: HashMap::new(),
+        }
+    }
+
+    // ---- diagnostics
+
+    fn where_is(&self, m: usize) -> String {
+        if self.single {
+            return format!("{}", self.cur_span);
+        }
+        let md = &self.modules[m];
+        let module = if md.path.is_empty() { "root module".to_string() } else { format!("module {}", md.path.join("::")) };
+        match self.file_of(m) {
+            Some(f) => format!("{}:{} ({})", f, self.cur_span, module),
+            None => format!("{} ({})", self.cur_span, module),
+        }
+    }
+
+    fn file_of(&self, mut m: usize) -> Option<String> {
+        loop {
+            let md = &self.modules[m];
+            if !md.inline {
+                return md.file.clone();
+            }
+            match md.parent {
+                Some(p) => m = p,
+                None => return md.file.clone(),
+            }
+        }
+    }
+
+    fn error_at(&mut self, m: usize, span: Span, msg: String) {
+        let saved = self.cur_span;
+        self.cur_span = span;
+        let loc = self.where_is(m);
+        self.cur_span = saved;
+        self.errors.push(format!("error: {} --> {}", msg, loc));
+    }
+
+    fn error(&mut self, msg: String) {
+        let (m, s) = (self.cur_mod, self.cur_span);
+        let ctx = if self.cur_item.is_empty() { String::new() } else { format!(" (in `{}`)", self.cur_item) };
+        self.error_at(m, s, format!("{}{}", msg, ctx));
+    }
+
+    fn module_display(&self, m: usize) -> String {
+        let p = &self.modules[m].path;
+        if p.is_empty() {
+            "the root module".to_string()
+        } else {
+            format!("module `{}`", p.join("::"))
+        }
+    }
+
+    // ---- module tree
+
+    fn new_module(&mut self, path: Vec<String>, file: Option<String>, parent: Option<usize>, inline: bool, vis: Visibility) -> usize {
+        let id = self.modules.len();
+        self.modules.push(Module { path: path.clone(), file, parent, inline, children: BTreeMap::new(), defs: BTreeMap::new(), imports: Vec::new(), vis });
+        self.by_path.insert(path, id);
+        id
+    }
+
+    /// The module for `path`, creating missing ancestors as namespace modules.
+    fn ensure_module(&mut self, path: &[String]) -> usize {
+        if let Some(&id) = self.by_path.get(path) {
+            return id;
+        }
+        let parent = self.ensure_module(&path[..path.len() - 1]);
+        let id = self.new_module(path.to_vec(), None, Some(parent), false, Visibility::Pub);
+        self.modules[parent].children.insert(path[path.len() - 1].clone(), id);
+        id
+    }
+
+    fn check_module_name(&mut self, m: usize, name: &str, span: Span) {
+        if name == "std" {
+            self.error_at(m, span, format!("reserved name: a module cannot be named `std` (it is the standard library; Document 15 §8.4)"));
+        } else if known::is_compiler_known(name) {
+            self.error_at(m, span, format!("reserved name: a module cannot be named `{}` (a compiler-known name; Document 15 §8.4)", name));
+        } else if let Some(k) = Keyword::from_str(name) {
+            if k.is_syntax_keyword() {
+                self.error_at(m, span, format!("reserved name: `{}` is a keyword and cannot be a module name", name));
+            }
+        } else if !crate::package::valid_module_name(name) {
+            self.error_at(m, span, format!("`{}` cannot be a module name: module names are lowercase ASCII letters, digits and `_`, not starting with a digit", name));
+        }
+    }
+
+    // ---- collection
+
+    /// Registers the declarations of `items` in module `m`; returns the items that stay in the program.
+    fn collect(&mut self, m: usize, items: Vec<Item>) -> Vec<Item> {
+        let mut kept = Vec::new();
+        for mut item in items {
+            let span = item.span;
+            match item.kind {
+                ItemKind::Mod(md) => {
+                    self.check_module_name(m, &md.name, span);
+                    let mut path = self.modules[m].path.clone();
+                    path.push(md.name.clone());
+                    if let Some(prev) = self.modules[m].children.get(&md.name).copied() {
+                        let what = if self.modules[prev].inline { "another inline `mod`" } else { "a file or directory of that name" };
+                        self.error_at(m, span, format!("the module `{}` is declared twice in {}: `mod {}` collides with {} (a module is a file, a directory or an inline `mod`, never two of them; Document 15 §8.2)", md.name, self.module_display(m), md.name, what));
+                        continue;
+                    }
+                    let child = self.new_module(path, None, Some(m), true, item.visibility.clone());
+                    self.modules[m].children.insert(md.name.clone(), child);
+                    let inner = self.collect(child, md.items);
+                    self.kept.entry(child).or_default().extend(inner);
+                }
+                ItemKind::Use(u) => {
+                    let vis = item.visibility.clone();
+                    if u.items.is_empty() {
+                        let name = u.alias.clone().unwrap_or_else(|| u.path.last().cloned().unwrap_or_default());
+                        self.modules[m].imports.push(Import { segs: u.path.clone(), name, vis, span, state: ImportState::Pending });
+                    } else {
+                        for n in &u.items {
+                            let mut segs = u.path.clone();
+                            segs.push(n.name.clone());
+                            let name = n.alias.clone().unwrap_or_else(|| n.name.clone());
+                            self.modules[m].imports.push(Import { segs, name, vis: vis.clone(), span, state: ImportState::Pending });
+                        }
+                    }
+                }
+                ItemKind::Import(i) => {
+                    let ident = i.name.replace('-', "_");
+                    if self.single {
+                        self.error_at(m, span, format!("`import {};` needs a package: create a `mountain.toml` next to the file and list `{}` in `[dependencies]` (Document 15 §8.6)", i.name, i.name));
+                    } else if !self.deps.contains(&ident) {
+                        self.error_at(m, span, format!("`import {};`: `{}` is not listed in `[dependencies]` of mountain.toml (Document 15 §8.6)", i.name, i.name));
+                    } else {
+                        self.error_at(m, span, format!("`import {};` is not yet supported by codegen — Phase 14 (dependencies are built in milestone M4)", i.name));
+                    }
+                }
+                ItemKind::TargetBlock(kind, inner) => {
+                    let inner = self.collect(m, inner);
+                    kept.push(Item { attrs: item.attrs, visibility: item.visibility, kind: ItemKind::TargetBlock(kind, inner), span });
+                }
+                ItemKind::Impl(_) => kept.push(item),
+                _ => {
+                    if let Some((kind, name)) = kind_of(&item.kind) {
+                        let name = name.to_string();
+                        if contains_mangle_marker(&name) {
+                            self.error_at(m, span, format!("reserved name: `{}` contains `_M` followed by a digit, which the compiler uses to name the items of modules; rename it", name));
+                        }
+                        let mangled = mangle(&self.modules[m].path, &name);
+                        let id = self.defs.len();
+                        self.defs.push(Def { module: m, name: name.clone(), kind, vis: item.visibility.clone(), mangled: mangled.clone(), span });
+                        // two items of one module with the same name are reported by the type checker as before;
+                        // the first one is the one paths resolve to
+                        self.modules[m].defs.entry(name).or_insert(id);
+                        set_name(&mut item.kind, mangled);
+                    }
+                    kept.push(item);
+                }
+            }
+        }
+        kept
+    }
+
+    /// After collection: a name may be declared once per module among {sub-module, item, `use`}.
+    fn check_declarations(&mut self) {
+        for m in 0..self.modules.len() {
+            let mut seen: HashMap<String, (&'static str, Span)> = HashMap::new();
+            let mut problems: Vec<(Span, String)> = Vec::new();
+            let md = &self.modules[m];
+            for name in md.children.keys() {
+                seen.insert(name.clone(), ("a module", Span { line: 0, col: 0 }));
+            }
+            for (name, &d) in &md.defs {
+                let df = &self.defs[d];
+                if let Some((what, _)) = seen.get(name) {
+                    problems.push((df.span, format!("`{}` is declared as {} and as {} `{}` in {}; module names and item names share one namespace (Document 15 §8.2)", name, what, df.kind, name, self.module_display(m))));
+                } else {
+                    seen.insert(name.clone(), (df.kind, df.span));
+                }
+            }
+            for imp in &md.imports {
+                if let Some((what, _)) = seen.get(&imp.name) {
+                    let msg = if *what == "an import" {
+                        format!("`{}` is imported twice in {}: two `use` declarations bring in the same name (rename one with `as`; Document 15 §8.4)", imp.name, self.module_display(m))
+                    } else if *what == "a module" {
+                        format!("`{}` is imported by this `use` but a module `{}` already exists in {}; there is no shadowing between them (rename the import with `as`; Document 15 §8.4)", imp.name, imp.name, self.module_display(m))
+                    } else {
+                        format!("`{}` is imported by this `use` but {} `{}` already exists in {}; there is no shadowing between them (rename the import with `as`; Document 15 §8.4)", imp.name, what.trim_start_matches("a "), imp.name, self.module_display(m))
+                    };
+                    problems.push((imp.span, msg));
+                } else {
+                    seen.insert(imp.name.clone(), ("an import", imp.span));
+                }
+            }
+            for (span, msg) in problems {
+                self.error_at(m, span, msg);
+            }
+        }
+    }
+
+    // ---- lookup
+
+    fn lookup_in_module(&mut self, m: usize, name: &str) -> Option<Target> {
+        if let Some(&c) = self.modules[m].children.get(name) {
+            return Some(Target::Module(c));
+        }
+        if let Some(&d) = self.modules[m].defs.get(name) {
+            return Some(Target::Def(d));
+        }
+        if let Some(idx) = self.modules[m].imports.iter().position(|i| i.name == name) {
+            return self.resolve_import(m, idx);
+        }
+        None
+    }
+
+    fn lookup_in_module_no_imports(&self, m: usize, name: &str) -> Option<Target> {
+        if let Some(&c) = self.modules[m].children.get(name) {
+            return Some(Target::Module(c));
+        }
+        self.modules[m].defs.get(name).map(|&d| Target::Def(d))
+    }
+
+    /// First segment of a path or a single name, seen from module `from`: the module, its enclosing inline
+    /// modules up to the file module (with their `use`s when `with_imports`), then the package root.
+    fn lookup_first(&mut self, from: usize, name: &str, with_imports: bool) -> Option<Target> {
+        let mut m = from;
+        loop {
+            let found = if with_imports { self.lookup_in_module(m, name) } else { self.lookup_in_module_no_imports(m, name) };
+            if found.is_some() {
+                return found;
+            }
+            if !self.modules[m].inline {
+                break;
+            }
+            match self.modules[m].parent {
+                Some(p) => m = p,
+                None => break,
+            }
+        }
+        // the package root: a top-level module or an item of the root module
+        self.lookup_in_module_no_imports(0, name)
+    }
+
+    fn resolve_import(&mut self, m: usize, idx: usize) -> Option<Target> {
+        match self.modules[m].imports[idx].state {
+            ImportState::Done(t) => return Some(t),
+            ImportState::Failed => return None,
+            ImportState::Resolving => {
+                // a cycle: report it once, with the chain
+                let mut chain: Vec<String> = Vec::new();
+                let start = self.resolving_stack.iter().position(|&(a, b)| a == m && b == idx).unwrap_or(0);
+                for &(a, b) in &self.resolving_stack[start..] {
+                    let imp = &self.modules[a].imports[b];
+                    chain.push(format!("{}", path_text(&imp.segs)));
+                }
+                chain.push(path_text(&self.modules[m].imports[idx].segs));
+                let span = self.modules[m].imports[idx].span;
+                self.error_at(m, span, format!("cycle of imports: {} (none of these `use` declarations reaches a real item)", chain.join(" -> ")));
+                self.modules[m].imports[idx].state = ImportState::Failed;
+                return None;
+            }
+            ImportState::Pending => {}
+        }
+        self.modules[m].imports[idx].state = ImportState::Resolving;
+        self.resolving_stack.push((m, idx));
+        let segs = self.modules[m].imports[idx].segs.clone();
+        let span = self.modules[m].imports[idx].span;
+        let result = self.resolve_use_path(m, &segs, span);
+        self.resolving_stack.pop();
+        // a cycle found deeper may already have marked this entry as failed
+        if self.modules[m].imports[idx].state == ImportState::Failed {
+            return None;
+        }
+        match result {
+            Some(t) => {
+                self.modules[m].imports[idx].state = ImportState::Done(t);
+                Some(t)
+            }
+            None => {
+                self.modules[m].imports[idx].state = ImportState::Failed;
+                None
+            }
+        }
+    }
+
+    /// Resolves the path of a `use` declaration written in module `m`.
+    fn resolve_use_path(&mut self, m: usize, segs: &[String], span: Span) -> Option<Target> {
+        let text = path_text(segs);
+        let first = &segs[0];
+        if matches!(first.as_str(), "self" | "super" | "crate") {
+            self.error_at(m, span, format!("`use {}`: paths start at the package root; there is no `self`, `super` or `crate` (Document 15 §8.4)", text));
+            return None;
+        }
+        if first == "std" {
+            self.error_at(m, span, format!("`use {}`: the standard library is not yet supported — Phase 16 (Document 15 §8.4)", text));
+            return None;
+        }
+        let t = match self.lookup_first(m, first, false) {
+            Some(t) => t,
+            None => {
+                if known::is_compiler_known(first) {
+                    self.error_at(m, span, format!("`use {}`: `{}` is a compiler-known name and works everywhere without `use`", text, first));
+                } else {
+                    let hint = if self.single {
+                        format!(" (a single `.mtn` file has no other files: to use code from other files create a `mountain.toml`; Document 15 §8.3)")
+                    } else {
+                        String::new()
+                    };
+                    self.error_at(m, span, format!("`use {}`: unknown module or item `{}`: paths start at the package root{}", text, first, hint));
+                }
+                return None;
+            }
+        };
+        let mut cur = t;
+        let mut i = 1;
+        loop {
+            match cur {
+                Target::Def(d) => {
+                    if i < segs.len() {
+                        let df = &self.defs[d];
+                        let msg = if df.kind == "enum" {
+                            format!("`use {}`: `{}` is a variant of the enum `{}`; `use` imports items of modules, so import the enum (`use {};`) and write `{}::{}`", text, segs[i], df.name, path_text(&segs[..i]), df.name, segs[i])
+                        } else {
+                            format!("`use {}`: `{}` is {} `{}` and has no item `{}` that `use` can import", text, df.name, if df.kind == "struct" { "a struct" } else { "an item" }, df.name, segs[i])
+                        };
+                        self.error_at(m, span, msg);
+                        return None;
+                    }
+                    return Some(cur);
+                }
+                Target::Module(mm) => {
+                    if i == segs.len() {
+                        return Some(cur);
+                    }
+                    match self.lookup_in_module(mm, &segs[i]) {
+                        Some(n) => {
+                            cur = n;
+                            i += 1;
+                        }
+                        None => {
+                            if self.errors.iter().any(|e| e.contains("cycle of imports") && e.contains(&text)) {
+                                return None;
+                            }
+                            let mp = self.modules[mm].path.join("::");
+                            self.error_at(m, span, format!("`use {}`: there is no item or module `{}` in module `{}`", text, segs[i], mp));
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_all_imports(&mut self) {
+        for m in 0..self.modules.len() {
+            for idx in 0..self.modules[m].imports.len() {
+                let _ = self.resolve_import(m, idx);
+            }
+        }
+    }
+
+    // ---- scopes during the walk
+
+    fn is_generic(&self, n: &str) -> bool {
+        self.generics.iter().any(|f| f.contains(n))
+    }
+    fn is_local(&self, n: &str) -> bool {
+        self.locals.iter().any(|f| f.contains(n))
+    }
+    fn is_nested(&self, n: &str) -> bool {
+        self.nested.iter().any(|f| f.contains(n))
+    }
+
+    /// Resolves a (possibly multi-segment) name written in the current module. `Some((mangled, consumed))` if
+    /// the first `consumed` segments name the item `mangled`; `None` to leave the name as it is.
+    /// `value` is true for an expression position.
+    fn resolve_segs(&mut self, segs: &[String], value: bool) -> Option<(String, usize)> {
+        let first = segs[0].as_str();
+        let multi = segs.len() > 1;
+        if multi && matches!(first, "self" | "super" | "crate") {
+            if first == "self" && !value {
+                return None;
+            }
+            self.error(format!("`{}`: paths start at the package root; there is no `self`, `super` or `crate` (Document 15 §8.4)", path_text(segs)));
+            return None;
+        }
+        if multi && first == "std" {
+            self.error(format!("`{}`: the standard library is not yet supported — Phase 16 (Document 15 §8.4)", path_text(segs)));
+            return None;
+        }
+        if self.is_generic(first) || self.is_nested(first) {
+            return None;
+        }
+        if !multi && value && self.is_local(first) {
+            return None;
+        }
+        let from = self.cur_mod;
+        let t = match self.lookup_first(from, first, true) {
+            Some(t) => t,
+            None => {
+                if multi && !known::is_known_first_segment(first) && first.chars().next().map_or(false, |c| c.is_lowercase()) {
+                    let hint = if self.single { " (a single `.mtn` file has no other files; create a `mountain.toml` to use several)" } else { "" };
+                    self.error(format!("unknown module or item `{}` in the path `{}`: paths start at the package root{}", first, path_text(segs), hint));
+                }
+                return None;
+            }
+        };
+        let mut cur = t;
+        let mut i = 1;
+        loop {
+            match cur {
+                Target::Def(d) => return Some((self.defs[d].mangled.clone(), i)),
+                Target::Module(mm) => {
+                    if i == segs.len() {
+                        self.error(format!("`{}` is a module, not {}", path_text(segs), if value { "a value" } else { "a type" }));
+                        return None;
+                    }
+                    match self.lookup_in_module(mm, &segs[i]) {
+                        Some(n) => {
+                            cur = n;
+                            i += 1;
+                        }
+                        None => {
+                            let mp = self.modules[mm].path.join("::");
+                            self.error(format!("there is no item or module `{}` in module `{}` (path `{}`)", segs[i], mp, path_text(segs)));
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_type_name(&mut self, name: &mut String) {
+        let segs: Vec<String> = name.split("::").map(|s| s.to_string()).collect();
+        if let Some((mangled, consumed)) = self.resolve_segs(&segs, false) {
+            let mut out = mangled;
+            for s in &segs[consumed..] {
+                out.push_str("::");
+                out.push_str(s);
+            }
+            *name = out;
+        }
+    }
+
+    // ---- walking items
+
+    fn walk_generics(&mut self, g: &mut GenericParams) {
+        for p in g.0.iter_mut() {
+            match p {
+                GenericParam::Type { bounds, .. } => {
+                    for b in bounds.iter_mut() {
+                        self.walk_bound(b);
+                    }
+                }
+                GenericParam::Const { ty, .. } => self.walk_type(ty),
+            }
+        }
+    }
+
+    fn generic_names(g: &GenericParams) -> HashSet<String> {
+        g.0.iter()
+            .map(|p| match p {
+                GenericParam::Type { name, .. } => name.clone(),
+                GenericParam::Const { name, .. } => name.clone(),
+            })
+            .collect()
+    }
+
+    fn walk_bound(&mut self, b: &mut TraitBound) {
+        self.resolve_type_name(&mut b.name);
+        for a in b.args.iter_mut() {
+            self.walk_type(a);
+        }
+    }
+
+    fn walk_where(&mut self, w: &mut WhereClause) {
+        for wb in w.0.iter_mut() {
+            if !self.is_generic(&wb.name) {
+                self.resolve_type_name(&mut wb.name);
+            }
+            for b in wb.bounds.iter_mut() {
+                self.walk_bound(b);
+            }
+        }
+    }
+
+    fn walk_type(&mut self, t: &mut Type) {
+        match t {
+            Type::Primitive(_) | Type::Unit | Type::Never => {}
+            Type::Named(name, args) => {
+                if !self.is_generic(name) && !self.is_nested(name) && name != "Self" {
+                    self.resolve_type_name(name);
+                }
+                for a in args.iter_mut() {
+                    self.walk_type(a);
+                }
+            }
+            Type::Assoc(base, _) => self.walk_type(base),
+            Type::Array(inner, len) => {
+                self.walk_type(inner);
+                if let Some(e) = len {
+                    self.walk_expr(e);
+                }
+            }
+            Type::Tuple(v) => {
+                for x in v.iter_mut() {
+                    self.walk_type(x);
+                }
+            }
+            Type::Ref { inner, .. } | Type::RawPtr { inner, .. } => self.walk_type(inner),
+            Type::Dyn(name, args, _) => {
+                self.resolve_type_name(name);
+                for a in args.iter_mut() {
+                    self.walk_type(a);
+                }
+            }
+            Type::Fn(ps, r) => {
+                for p in ps.iter_mut() {
+                    self.walk_type(p);
+                }
+                self.walk_type(r);
+            }
+            Type::Option(i) => self.walk_type(i),
+            Type::Result(a, b) => {
+                self.walk_type(a);
+                self.walk_type(b);
+            }
+            Type::ConstArg(e) => self.walk_expr(e),
+        }
+    }
+
+    fn walk_type_ref(&mut self, r: &mut TypeRef) {
+        if !self.is_generic(&r.name) && !self.is_nested(&r.name) {
+            self.resolve_type_name(&mut r.name);
+        }
+        for a in r.args.iter_mut() {
+            self.walk_type(a);
+        }
+    }
+
+    fn walk_fn(&mut self, f: &mut FnDecl) {
+        let saved = std::mem::replace(&mut self.cur_item, demangle(&f.name));
+        self.generics.push(Self::generic_names(&f.generics));
+        self.walk_generics(&mut f.generics);
+        self.walk_where(&mut f.where_clause);
+        for p in f.params.iter_mut() {
+            self.walk_type(&mut p.ty);
+            if let Some(d) = &mut p.default {
+                self.walk_expr(d);
+            }
+        }
+        if let Some(r) = &mut f.return_type {
+            self.walk_type(r);
+        }
+        let mut frame: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
+        frame.insert("self".to_string());
+        self.locals.push(frame);
+        if let Some(body) = &mut f.body {
+            let mut names = HashSet::new();
+            collect_nested(body, &mut names);
+            self.nested.push(names);
+            self.walk_block_noscope(body);
+            self.nested.pop();
+        }
+        self.locals.pop();
+        self.generics.pop();
+        self.cur_item = saved;
+    }
+
+    fn walk_handler(&mut self, h: &mut OnHandler) {
+        for p in h.params.iter_mut() {
+            self.walk_type(&mut p.ty);
+        }
+        let mut frame: HashSet<String> = h.params.iter().map(|p| p.name.clone()).collect();
+        frame.insert("self".to_string());
+        self.locals.push(frame);
+        let mut names = HashSet::new();
+        collect_nested(&h.body, &mut names);
+        self.nested.push(names);
+        self.walk_block_noscope(&mut h.body);
+        self.nested.pop();
+        self.locals.pop();
+    }
+
+    fn walk_item(&mut self, item: &mut Item) {
+        for a in item.attrs.iter_mut() {
+            for e in a.args.iter_mut() {
+                self.walk_expr(e);
+            }
+        }
+        let name_for_ctx = kind_of(&item.kind).map(|(_, n)| demangle(n)).unwrap_or_default();
+        match &mut item.kind {
+            ItemKind::Fn(f) => self.walk_fn(f),
+            ItemKind::Struct(s) => {
+                self.cur_item = name_for_ctx;
+                self.generics.push(Self::generic_names(&s.generics));
+                self.walk_generics(&mut s.generics);
+                match &mut s.body {
+                    StructBody::Named(fs) => {
+                        for f in fs.iter_mut() {
+                            self.walk_type(&mut f.ty);
+                        }
+                    }
+                    StructBody::Tuple(ts) => {
+                        for t in ts.iter_mut() {
+                            self.walk_type(t);
+                        }
+                    }
+                    StructBody::Unit => {}
+                }
+                self.generics.pop();
+            }
+            ItemKind::Enum(e) => {
+                self.cur_item = name_for_ctx;
+                self.generics.push(Self::generic_names(&e.generics));
+                self.walk_generics(&mut e.generics);
+                for v in e.variants.iter_mut() {
+                    for t in v.data.iter_mut() {
+                        self.walk_type(t);
+                    }
+                }
+                self.generics.pop();
+            }
+            ItemKind::Trait(t) => {
+                self.cur_item = name_for_ctx;
+                self.generics.push(Self::generic_names(&t.generics));
+                self.walk_generics(&mut t.generics);
+                for ti in t.items.iter_mut() {
+                    if let TraitItem::Fn(f) = ti {
+                        self.walk_fn(f);
+                    }
+                }
+                self.generics.pop();
+            }
+            ItemKind::Impl(im) => {
+                self.cur_item = "impl".to_string();
+                self.generics.push(Self::generic_names(&im.generics));
+                self.walk_generics(&mut im.generics);
+                if let Some(t) = &mut im.trait_ref {
+                    self.walk_type_ref(t);
+                }
+                self.walk_type_ref(&mut im.target);
+                self.walk_where(&mut im.where_clause);
+                for ii in im.items.iter_mut() {
+                    match ii {
+                        ImplItem::Fn(f) => self.walk_fn(f),
+                        ImplItem::AssocType(_, t) => self.walk_type(t),
+                    }
+                }
+                self.generics.pop();
+            }
+            ItemKind::Const(c) => {
+                self.cur_item = name_for_ctx;
+                self.walk_type(&mut c.ty);
+                self.walk_expr(&mut c.value);
+            }
+            ItemKind::Static(c) => {
+                self.cur_item = name_for_ctx;
+                self.walk_type(&mut c.ty);
+                self.walk_expr(&mut c.value);
+            }
+            ItemKind::TypeAlias(a) => {
+                self.cur_item = name_for_ctx;
+                self.generics.push(Self::generic_names(&a.generics));
+                self.walk_generics(&mut a.generics);
+                self.walk_type(&mut a.ty);
+                self.generics.pop();
+            }
+            ItemKind::Actor(a) => {
+                self.cur_item = name_for_ctx;
+                for it in a.items.iter_mut() {
+                    match it {
+                        ActorItem::State(s) => {
+                            self.walk_type(&mut s.ty);
+                            self.walk_expr(&mut s.value);
+                        }
+                        ActorItem::On(h) => self.walk_handler(h),
+                    }
+                }
+            }
+            ItemKind::Table(t) => {
+                self.cur_item = name_for_ctx;
+                for f in t.fields.iter_mut() {
+                    self.walk_type(&mut f.ty);
+                }
+            }
+            ItemKind::Index(i) => {
+                self.resolve_type_name(&mut i.table);
+            }
+            ItemKind::Ui(u) | ItemKind::Component(u) => {
+                self.cur_item = name_for_ctx;
+                for it in u.items.iter_mut() {
+                    match it {
+                        UiItem::State(s) => {
+                            self.walk_type(&mut s.ty);
+                            self.walk_expr(&mut s.value);
+                        }
+                        UiItem::Prop(p) => self.walk_type(&mut p.ty),
+                        UiItem::Render(b) | UiItem::Mount(b) | UiItem::Unmount(b) => self.walk_block(b),
+                        UiItem::Fn(f) => self.walk_fn(f),
+                    }
+                }
+            }
+            ItemKind::Server(s) => {
+                self.cur_item = name_for_ctx;
+                for it in s.items.iter_mut() {
+                    match it {
+                        ServerItem::Listen(args) => {
+                            for a in args.iter_mut() {
+                                self.walk_expr(&mut a.value);
+                            }
+                        }
+                        ServerItem::On(h) => self.walk_handler(h),
+                    }
+                }
+            }
+            ItemKind::Schema(s) => {
+                self.cur_item = name_for_ctx;
+                for (_, items) in s.versions.iter_mut() {
+                    for it in items.iter_mut() {
+                        self.walk_item(it);
+                    }
+                }
+            }
+            ItemKind::TargetBlock(_, items) => {
+                for it in items.iter_mut() {
+                    self.walk_item(it);
+                }
+            }
+            ItemKind::Mod(_) | ItemKind::Use(_) | ItemKind::Import(_) => {}
+        }
+    }
+
+    /// An item written inside a function body: its own name stays (it is local), its references resolve.
+    fn walk_nested_item(&mut self, item: &mut Item) {
+        match &item.kind {
+            ItemKind::Mod(_) | ItemKind::Use(_) | ItemKind::Import(_) => {
+                self.error("`mod`, `use` and `import` are not supported inside a function body; write them at the top of a file (Document 15 §8.4)".to_string());
+            }
+            _ => self.walk_item(item),
+        }
+    }
+
+    // ---- blocks, statements, patterns
+
+    fn walk_block(&mut self, b: &mut Block) {
+        self.locals.push(HashSet::new());
+        self.walk_block_noscope(b);
+        self.locals.pop();
+    }
+
+    fn walk_block_noscope(&mut self, b: &mut Block) {
+        for s in b.stmts.iter_mut() {
+            match s {
+                Stmt::Let { pattern, ty, value, .. } => {
+                    if let Some(v) = value {
+                        self.walk_expr(v);
+                    }
+                    if let Some(t) = ty {
+                        self.walk_type(t);
+                    }
+                    let mut binds = Vec::new();
+                    self.walk_pattern(pattern, &mut binds);
+                    self.bind(binds);
+                }
+                Stmt::Expr(e) | Stmt::Yield(e) => self.walk_expr(e),
+                Stmt::Item(it) => self.walk_nested_item(it),
+                Stmt::Return(v) => {
+                    if let Some(v) = v {
+                        self.walk_expr(v);
+                    }
+                }
+                Stmt::Break { value, .. } => {
+                    if let Some(v) = value {
+                        self.walk_expr(v);
+                    }
+                }
+                Stmt::Continue { .. } => {}
+                Stmt::TargetBlock(_, blk) => self.walk_block(blk),
+            }
+        }
+        if let Some(t) = &mut b.tail {
+            self.walk_expr(t);
+        }
+    }
+
+    fn bind(&mut self, names: Vec<String>) {
+        if let Some(f) = self.locals.last_mut() {
+            for n in names {
+                f.insert(n);
+            }
+        }
+    }
+
+    fn walk_pattern(&mut self, p: &mut Pattern, binds: &mut Vec<String>) {
+        match p {
+            Pattern::Literal(_) | Pattern::Wildcard => {}
+            Pattern::Ident(n) => binds.push(n.clone()),
+            Pattern::Mut(n) => binds.push(n.clone()),
+            Pattern::TupleStruct(name, subs) => {
+                if !self.is_nested(name) {
+                    self.resolve_type_name(name);
+                }
+                for s in subs.iter_mut() {
+                    self.walk_pattern(s, binds);
+                }
+            }
+            Pattern::Tuple(v) | Pattern::Or(v) => {
+                for s in v.iter_mut() {
+                    self.walk_pattern(s, binds);
+                }
+            }
+            Pattern::Array(v, rest) => {
+                for s in v.iter_mut() {
+                    self.walk_pattern(s, binds);
+                }
+                if let Some(Some(n)) = rest {
+                    binds.push(n.clone());
+                }
+            }
+        }
+    }
+
+    // ---- expressions
+
+    fn walk_args(&mut self, args: &mut [Arg]) {
+        for a in args.iter_mut() {
+            self.walk_expr(&mut a.value);
+        }
+    }
+
+    fn walk_if(&mut self, i: &mut IfExpr) {
+        self.walk_expr(&mut i.cond);
+        self.walk_block(&mut i.then_block);
+        match &mut i.else_branch {
+            Some(ElseBranch::If(x)) => self.walk_if(x),
+            Some(ElseBranch::Block(b)) => self.walk_block(b),
+            None => {}
+        }
+    }
+
+    fn walk_expr(&mut self, e: &mut Expr) {
+        match e {
+            Expr::Literal(_) => {}
+            Expr::Ident(n) => {
+                if !self.is_local(n) && !self.is_generic(n) && !self.is_nested(n) {
+                    let name = n.clone();
+                    let from = self.cur_mod;
+                    match self.lookup_first(from, &name, true) {
+                        Some(Target::Def(d)) => *n = self.defs[d].mangled.clone(),
+                        Some(Target::Module(_)) => {
+                            self.error(format!("`{}` is a module, not a value", name));
+                        }
+                        None => {}
+                    }
+                }
+            }
+            Expr::Path(segs) => {
+                if let Some((mangled, consumed)) = self.resolve_segs(segs, true) {
+                    let mut v = vec![mangled];
+                    v.extend(segs[consumed..].iter().cloned());
+                    if v.len() == 1 {
+                        *e = Expr::Ident(v.pop().unwrap());
+                    } else {
+                        *segs = v;
+                    }
+                }
+            }
+            Expr::TurbofishPath { path, gens } => {
+                if let Some((mangled, consumed)) = self.resolve_segs(path, true) {
+                    let mut v = vec![mangled];
+                    v.extend(path[consumed..].iter().cloned());
+                    let shift = consumed - 1;
+                    let mut bad = false;
+                    for (idx, _) in gens.iter_mut() {
+                        if *idx < shift {
+                            bad = true;
+                        } else {
+                            *idx -= shift;
+                        }
+                    }
+                    if bad {
+                        self.error("generic arguments cannot be written on a module name".to_string());
+                    }
+                    *path = v;
+                }
+                for (_, args) in gens.iter_mut() {
+                    for t in args.iter_mut() {
+                        self.walk_type(t);
+                    }
+                }
+            }
+            Expr::Paren(x) | Expr::Await(x) | Expr::Propagate(x) | Expr::Throw(x) | Expr::Yield(x) | Expr::Deref(x) | Expr::Volatile(x) | Expr::Spawn(x) => self.walk_expr(x),
+            Expr::Borrow { expr, .. } | Expr::Unary { expr, .. } | Expr::Field { expr, .. } => self.walk_expr(expr),
+            Expr::Tuple(v) | Expr::Array(v) => {
+                for x in v.iter_mut() {
+                    self.walk_expr(x);
+                }
+            }
+            Expr::ArrayRepeat(a, b) => {
+                self.walk_expr(a);
+                self.walk_expr(b);
+            }
+            Expr::StructLit { name, fields, spread } => {
+                if !self.is_nested(name) && !self.is_generic(name) {
+                    self.resolve_type_name(name);
+                }
+                for (_, x) in fields.iter_mut() {
+                    self.walk_expr(x);
+                }
+                if let Some(s) = spread {
+                    self.walk_expr(s);
+                }
+            }
+            Expr::If(i) => self.walk_if(i),
+            Expr::Match(m) => {
+                self.walk_expr(&mut m.scrutinee);
+                for arm in m.arms.iter_mut() {
+                    self.locals.push(HashSet::new());
+                    let mut binds = Vec::new();
+                    for p in arm.patterns.iter_mut() {
+                        self.walk_pattern(p, &mut binds);
+                    }
+                    self.bind(binds);
+                    if let Some(g) = &mut arm.guard {
+                        self.walk_expr(g);
+                    }
+                    match &mut arm.body {
+                        MatchArmBody::Expr(x) => self.walk_expr(x),
+                        MatchArmBody::Block(b) => self.walk_block(b),
+                    }
+                    self.locals.pop();
+                }
+            }
+            Expr::Loop(l) => match l.as_mut() {
+                LoopExpr::Loop { body, .. } => self.walk_block(body),
+                LoopExpr::While { cond, body, .. } => {
+                    self.walk_expr(cond);
+                    self.walk_block(body);
+                }
+                LoopExpr::For { pattern, iter, body, .. } => {
+                    self.walk_expr(iter);
+                    self.locals.push(HashSet::new());
+                    let mut binds = Vec::new();
+                    self.walk_pattern(pattern, &mut binds);
+                    self.bind(binds);
+                    self.walk_block(body);
+                    self.locals.pop();
+                }
+                LoopExpr::DoWhile { body, cond } => {
+                    self.walk_block(body);
+                    self.walk_expr(cond);
+                }
+            },
+            Expr::Closure(c) => {
+                self.locals.push(HashSet::new());
+                for (p, t) in c.params.iter_mut() {
+                    if let Some(t) = t {
+                        self.walk_type(t);
+                    }
+                    let mut binds = Vec::new();
+                    self.walk_pattern(p, &mut binds);
+                    self.bind(binds);
+                }
+                if let Some(r) = &mut c.return_type {
+                    self.walk_type(r);
+                }
+                match &mut c.body {
+                    ClosureBody::Expr(x) => self.walk_expr(x),
+                    ClosureBody::Block(b) => self.walk_block(b),
+                }
+                self.locals.pop();
+            }
+            Expr::Block(b) | Expr::Unsafe(b) => self.walk_block(b),
+            Expr::Binary { lhs, rhs, .. } | Expr::Assign { lhs, rhs, .. } => {
+                self.walk_expr(lhs);
+                self.walk_expr(rhs);
+            }
+            Expr::Cast { expr, ty } => {
+                self.walk_expr(expr);
+                self.walk_type(ty);
+            }
+            Expr::Range { lo, hi, .. } => {
+                self.walk_expr(lo);
+                self.walk_expr(hi);
+            }
+            Expr::Index { expr, index } => {
+                self.walk_expr(expr);
+                self.walk_expr(index);
+            }
+            Expr::Call { callee, args } => {
+                self.walk_expr(callee);
+                self.walk_args(args);
+            }
+            Expr::MethodCall { receiver, args, gens, .. } => {
+                self.walk_expr(receiver);
+                self.walk_args(args);
+                for t in gens.iter_mut() {
+                    self.walk_type(t);
+                }
+            }
+            Expr::Select(arms) => {
+                for a in arms.iter_mut() {
+                    self.walk_expr(&mut a.channel_expr);
+                    self.locals.push(HashSet::new());
+                    let mut binds = Vec::new();
+                    self.walk_pattern(&mut a.pattern, &mut binds);
+                    self.bind(binds);
+                    self.walk_expr(&mut a.body);
+                    self.locals.pop();
+                }
+            }
+            Expr::Query(q) => {
+                self.resolve_type_name(&mut q.table);
+            }
+            Expr::TryCatch { try_block, catch_var, catch_block } => {
+                self.walk_block(try_block);
+                self.locals.push(HashSet::new());
+                self.bind(vec![catch_var.clone()]);
+                self.walk_block(catch_block);
+                self.locals.pop();
+            }
+            Expr::Return(v) => {
+                if let Some(v) = v {
+                    self.walk_expr(v);
+                }
+            }
+            Expr::Styled { expr, props } => {
+                self.walk_expr(expr);
+                for (_, x) in props.iter_mut() {
+                    self.walk_expr(x);
+                }
+            }
+            Expr::Layout { expr, props, children } => {
+                self.walk_expr(expr);
+                for (_, x) in props.iter_mut() {
+                    self.walk_expr(x);
+                }
+                for x in children.iter_mut() {
+                    self.walk_expr(x);
+                }
+            }
+            Expr::ComponentChildren { name, children } => {
+                if !self.is_nested(name) {
+                    self.resolve_type_name(name);
+                }
+                for x in children.iter_mut() {
+                    self.walk_expr(x);
+                }
+            }
+            Expr::EventHandler { body, .. } => self.walk_expr(body),
+        }
+    }
+}
+
+/// Names of the items declared anywhere inside a function body (they are local to the function).
+fn collect_nested(b: &Block, out: &mut HashSet<String>) {
+    fn expr(e: &Expr, out: &mut HashSet<String>) {
+        for c in expr_children(e) {
+            match c {
+                Child::E(x) => expr(x, out),
+                Child::B(bb) => collect_nested(bb, out),
+            }
+        }
+    }
+    for s in &b.stmts {
+        match s {
+            Stmt::Item(it) => {
+                if let Some((_, n)) = kind_of(&it.kind) {
+                    out.insert(n.to_string());
+                }
+            }
+            Stmt::TargetBlock(_, blk) => collect_nested(blk, out),
+            _ => {}
+        }
+    }
+    for c in block_children(b) {
+        match c {
+            Child::E(x) => expr(x, out),
+            Child::B(bb) => collect_nested(bb, out),
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ entry points
+
+/// Resolves a package (or a single file: one root module). Returns every error found, in a deterministic order.
+pub fn resolve(mut sources: Vec<ModuleSource>, opts: Options) -> Result<Resolved, Vec<String>> {
+    let mut r = Resolver::new(opts.single_file, opts.dependencies);
+    sources.sort_by(|a, b| a.path.cmp(&b.path));
+    // the root module is always module 0
+    let root_file = sources.iter().find(|s| s.path.is_empty()).and_then(|s| s.file.clone());
+    r.new_module(Vec::new(), root_file, None, false, Visibility::Pub);
+    // all file modules first, so that a root item can be checked against a module of the same name
+    let mut pending: Vec<(usize, Vec<Item>)> = Vec::new();
+    for s in sources {
+        let id = if s.path.is_empty() { 0 } else { r.ensure_module(&s.path) };
+        if !s.path.is_empty() {
+            r.modules[id].file = s.file.clone();
+            // reserved names (a file or directory module is normally caught by package loading already)
+            let last = s.path[s.path.len() - 1].clone();
+            if known::is_compiler_known(&last) || last == "std" {
+                r.cur_span = Span { line: 1, col: 1 };
+                r.error_at(id, Span { line: 1, col: 1 }, format!("reserved name: a module cannot be named `{}` (Document 15 §8.4)", last));
+            }
+        }
+        pending.push((id, s.items));
+    }
+    for (id, items) in pending {
+        let kept = r.collect(id, items);
+        r.kept.entry(id).or_default().extend(kept);
+    }
+    r.check_declarations();
+    r.resolve_all_imports();
+    // walk every kept item, module by module in path order (root first)
+    let order: Vec<usize> = r.by_path.values().copied().collect();
+    let mut program = Program { items: Vec::new() };
+    for m in order {
+        let mut items = r.kept.remove(&m).unwrap_or_default();
+        r.cur_mod = m;
+        for it in items.iter_mut() {
+            r.cur_span = it.span;
+            r.cur_item.clear();
+            r.generics.clear();
+            r.locals.clear();
+            r.nested.clear();
+            r.walk_item(it);
+        }
+        program.items.extend(items);
+    }
+    if !r.errors.is_empty() {
+        let mut e = r.errors;
+        e.dedup();
+        return Err(e);
+    }
+    let mut files = BTreeMap::new();
+    for m in &r.modules {
+        let mut mm = m;
+        let mut file = mm.file.clone();
+        // an inline module reports the file of its enclosing file module
+        while mm.inline {
+            match mm.parent {
+                Some(p) => {
+                    mm = &r.modules[p];
+                    file = mm.file.clone();
+                }
+                None => break,
+            }
+        }
+        files.insert(m.path.clone(), file);
+    }
+    Ok(Resolved { program, info: ResolveInfo { single_file: r.single, files } })
+}
+
+/// Convenience for a loose file: one root module.
+pub fn resolve_single(program: Program, file: &str, dependencies: Vec<String>) -> Result<Resolved, Vec<String>> {
+    resolve(
+        vec![ModuleSource { path: Vec::new(), file: Some(file.to_string()), items: program.items }],
+        Options { single_file: true, dependencies },
+    )
+}

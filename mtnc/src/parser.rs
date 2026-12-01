@@ -174,7 +174,7 @@ impl Parser {
     /// The keyword set is the lexer's own table (`Keyword::from_str`); there is no second list.
     fn expect_decl_name(&mut self, what: &str) -> ParseResult<String> {
         if let TokenKind::Keyword(k) = self.peek_kind().clone() {
-            if k.forbidden_as_field_name() {
+            if k.is_syntax_keyword() {
                 // report once and carry on as if the name were fine, so no follow-up error appears
                 let span = self.here();
                 self.errors.push(ParseError {
@@ -437,8 +437,18 @@ impl Parser {
         Ok(GenericParams(params))
     }
 
+    /// A possibly qualified type or trait name (`Item`, `model::Item`, `a::b::Item`; Document 15 §8.4: paths work in
+    /// every type position). The segments are joined with `::`, like `Type::Named`.
+    fn parse_type_path_name(&mut self) -> ParseResult<String> {
+        let mut name = self.expect_word()?;
+        for seg in self.parse_further_path_segments()? {
+            name = format!("{}::{}", name, seg);
+        }
+        Ok(name)
+    }
+
     fn parse_trait_bound(&mut self) -> ParseResult<TraitBound> {
-        let name = self.expect_word()?;
+        let name = self.parse_type_path_name()?;
         let args = self.parse_generic_args_opt()?;
         Ok(TraitBound { name, args })
     }
@@ -652,7 +662,7 @@ impl Parser {
     }
 
     fn parse_type_ref(&mut self) -> ParseResult<TypeRef> {
-        let name = self.expect_word()?;
+        let name = self.parse_type_path_name()?;
         let args = self.parse_generic_args_opt()?;
         Ok(TypeRef { name, args })
     }
@@ -1086,7 +1096,7 @@ impl Parser {
             return Ok(Type::Ref { lifetime: None, mutable, inner: Box::new(inner) });
         }
         if self.eat_kw(Keyword::Dyn) {
-            let name = self.expect_word()?;
+            let name = self.parse_type_path_name()?;
             let args = self.parse_generic_args_opt()?;
             // `dyn T + Send + Sync`: the auto-trait bounds of a trait object (Document 12 §3 / Phase 13 M0).
             // bit 1 = Send, bit 2 = Sync; each at most once.
