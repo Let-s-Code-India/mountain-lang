@@ -1,0 +1,10 @@
+use bank::rules::Rule;
+pub struct Ledger { first: Box<dyn Rule>, second: Box<dyn Rule>, count: i32 }
+impl Ledger {
+    pub fn new(a: Box<dyn Rule>, b: Box<dyn Rule>) -> Ledger { Ledger { first: a, second: b, count: 2 } }
+    pub fn check(borrow self, balance: i32, amount: i32) -> bool {
+        if !self.first.allows(balance, amount) { return false; }
+        self.second.allows(balance, amount)
+    }
+    pub fn rules(borrow self) -> i32 { self.count }
+}

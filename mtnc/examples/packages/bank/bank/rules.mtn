@@ -1,1 +1,7 @@
-
+pub trait Rule { fn allows(borrow self, balance: i32, amount: i32) -> bool; }
+pub struct NoOverdraft { floor: i32 }
+impl NoOverdraft { pub fn new() -> NoOverdraft { NoOverdraft { floor: 0 } } }
+pub struct Limit { max: i32 }
+impl Limit { pub fn new(max: i32) -> Limit { Limit { max: max } } }
+impl Rule for NoOverdraft { fn allows(borrow self, balance: i32, amount: i32) -> bool { amount <= balance - self.floor } }
+impl Rule for Limit { fn allows(borrow self, balance: i32, amount: i32) -> bool { amount <= self.max } }

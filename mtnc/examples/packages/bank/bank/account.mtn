@@ -1,0 +1,12 @@
+pub struct Account { id: i32, balance: i32 }
+pub struct AccountBuilder { id: i32, total: i32 }
+impl AccountBuilder {
+    pub fn new(id: i32) -> AccountBuilder { AccountBuilder { id: id, total: 0 } }
+    pub fn deposit(self, n: i32) -> AccountBuilder { AccountBuilder { id: self.id, total: self.total + n } }
+    pub fn build(self) -> Account { Account { id: self.id, balance: self.total } }
+}
+impl Account {
+    pub fn id(borrow self) -> i32 { self.id }
+    pub fn balance(borrow self) -> i32 { self.audit() }
+    fn audit(borrow self) -> i32 { self.balance }
+}
