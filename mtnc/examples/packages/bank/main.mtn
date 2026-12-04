@@ -1,0 +1,12 @@
+use bank::account::{Account, AccountBuilder};
+use bank::rules::{NoOverdraft, Limit};
+use bank::ledger::Ledger;
+fn main() {
+    let acc = AccountBuilder::new(7).deposit(50).deposit(25).build();
+    println(acc.id());
+    println(acc.balance());
+    let l = Ledger::new(Box::new(NoOverdraft::new()), Box::new(Limit::new(100)));
+    println(l.check(acc.balance(), 30));
+    println(l.check(acc.balance(), 90));
+    println(l.rules());
+}
