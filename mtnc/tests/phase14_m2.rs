@@ -93,8 +93,8 @@ fn naming_collision_network_utils_and_parsing_utils() {
     runs(
         &[
             ("main.mtn", "use network::utils::helper as nh;\nuse parsing::utils;\nfn helper() -> i32 { 1 }\nfn main() {\n    println(helper());\n    println(nh());\n    println(utils::helper());\n    println(network::utils::helper());\n    println(parsing::utils::helper());\n}\n"),
-            ("network/utils.mtn", "fn helper() -> i32 { 10 }\n"),
-            ("parsing/utils.mtn", "fn helper() -> i32 { 20 }\n"),
+            ("network/utils.mtn", "pub fn helper() -> i32 { 10 }\n"),
+            ("parsing/utils.mtn", "pub fn helper() -> i32 { 20 }\n"),
         ],
         "1\n10\n20\n10\n20\n",
     );
@@ -105,7 +105,7 @@ fn namespace_directory_without_a_file() {
     runs(
         &[
             ("main.mtn", "use deep::inner::f;\nfn main() { println(f(2)); println(deep::inner::f(3)); }\n"),
-            ("deep/inner.mtn", "fn f(x: i32) -> i32 { x * 100 }\n"),
+            ("deep/inner.mtn", "pub fn f(x: i32) -> i32 { x * 100 }\n"),
         ],
         "200\n300\n",
     );
@@ -117,8 +117,8 @@ fn file_and_directory_with_the_same_name() {
     runs(
         &[
             ("main.mtn", "use network::Config;\nuse network::client::connect;\nfn main() {\n    let c = Config { port: 80 };\n    println(c.port);\n    println(connect(c.port));\n}\n"),
-            ("network.mtn", "struct Config { port: i32 }\n"),
-            ("network/client.mtn", "use network::Config;\nfn connect(p: i32) -> i32 { let c = Config { port: p + 1 }; c.port }\n"),
+            ("network.mtn", "pub struct Config { pub port: i32 }\n"),
+            ("network/client.mtn", "use network::Config;\npub fn connect(p: i32) -> i32 { let c = Config { port: p + 1 }; c.port }\n"),
         ],
         "80\n81\n",
     );
@@ -129,7 +129,7 @@ fn six_levels_of_nesting() {
     runs(
         &[
             ("main.mtn", "use a::b::c::d::e::f::deepest;\nfn main() { println(deepest()); println(a::b::c::d::e::f::deepest() + 1); }\n"),
-            ("a/b/c/d/e/f.mtn", "fn deepest() -> i32 { 6 }\n"),
+            ("a/b/c/d/e/f.mtn", "pub fn deepest() -> i32 { 6 }\n"),
         ],
         "6\n7\n",
     );
@@ -140,8 +140,8 @@ fn cyclic_references_between_modules_are_fine() {
     runs(
         &[
             ("main.mtn", "use even::isEven;\nfn main() { println(isEven(10)); println(isEven(7)); }\n"),
-            ("even.mtn", "use odd::isOdd;\nfn isEven(n: i32) -> bool { if n == 0 { true } else { isOdd(n - 1) } }\n"),
-            ("odd.mtn", "use even::isEven;\nfn isOdd(n: i32) -> bool { if n == 0 { false } else { isEven(n - 1) } }\n"),
+            ("even.mtn", "use odd::isOdd;\npub fn isEven(n: i32) -> bool { if n == 0 { true } else { isOdd(n - 1) } }\n"),
+            ("odd.mtn", "use even::isEven;\npub fn isOdd(n: i32) -> bool { if n == 0 { false } else { isEven(n - 1) } }\n"),
         ],
         "true\nfalse\n",
     );
@@ -164,7 +164,7 @@ fn inline_mod_in_one_file_used_from_another() {
     runs(
         &[
             ("main.mtn", "use utilities::math::square;\nuse utilities::strings::twice;\nfn main() { println(square(7)); println(twice(5)); println(utilities::math::square(2)); }\n"),
-            ("utilities.mtn", "mod math {\n    pub fn square(x: i32) -> i32 { x * x }\n}\nmod strings {\n    pub fn twice(x: i32) -> i32 { math_helper(x) }\n    fn math_helper(x: i32) -> i32 { x + x }\n}\n"),
+            ("utilities.mtn", "pub mod math {\n    pub fn square(x: i32) -> i32 { x * x }\n}\npub mod strings {\n    pub fn twice(x: i32) -> i32 { math_helper(x) }\n    fn math_helper(x: i32) -> i32 { x + x }\n}\n"),
         ],
         "49\n10\n4\n",
     );
@@ -271,16 +271,16 @@ fn actors_with_the_same_name_in_two_modules() {
     runs(
         &[
             ("main.mtn", "use a::Counter as CA;\nuse b::Counter as CB;\nfn main() {\n    let x = CA::spawn();\n    let y = CB::spawn();\n    x.send(CA::inc(5));\n    y.send(CB::inc(7));\n    x.send(CA::show());\n}\n"),
-            ("a.mtn", "actor Counter {\n    state n: i32 = 0;\n    on inc(by: i32) { self.n = self.n + by; }\n    on show() { println(self.n); }\n}\n"),
-            ("b.mtn", "actor Counter {\n    state n: i32 = 100;\n    on inc(by: i32) { self.n = self.n + by; }\n    on show() { println(self.n); }\n}\n"),
+            ("a.mtn", "pub actor Counter {\n    state n: i32 = 0;\n    on inc(by: i32) { self.n = self.n + by; }\n    on show() { println(self.n); }\n}\n"),
+            ("b.mtn", "pub actor Counter {\n    state n: i32 = 100;\n    on inc(by: i32) { self.n = self.n + by; }\n    on show() { println(self.n); }\n}\n"),
         ],
         "5\n",
     );
     let msg = rejects(
         &[
             ("main.mtn", "use a::Counter as CA;\nfn main() { let x = CA::spawn(); x.send(inc(1)); }\n"),
-            ("a.mtn", "actor Counter { state n: i32 = 0; on inc(by: i32) { self.n = self.n + by; } }\n"),
-            ("b.mtn", "actor Counter { state n: i32 = 0; on inc(by: i32) { self.n = self.n + by; } }\n"),
+            ("a.mtn", "pub actor Counter { state n: i32 = 0; on inc(by: i32) { self.n = self.n + by; } }\n"),
+            ("b.mtn", "pub actor Counter { state n: i32 = 0; on inc(by: i32) { self.n = self.n + by; } }\n"),
         ],
         &["a::Counter", "b::Counter", "main.mtn"],
     );
@@ -800,7 +800,7 @@ fn compiler_known_names_work_in_every_module_without_use() {
     runs(
         &[
             ("main.mtn", "fn main() { deep::a::go(); }\n"),
-            ("deep/a.mtn", "fn go() {\n    let b = Box::new(5);\n    println(*b);\n    let (tx, rx) = channel::<i32>(2);\n    tx.send(9);\n    match rx.recv() { Some(v) => println(v), None => println(0) }\n    let t = thread::spawnOS(move || { 7 });\n    println(t.join());\n    eprintln(\"to stderr\");\n    let o: Option<i32> = Some(3);\n    match o { Some(v) => println(v), None => println(0) }\n}\n"),
+            ("deep/a.mtn", "pub fn go() {\n    let b = Box::new(5);\n    println(*b);\n    let (tx, rx) = channel::<i32>(2);\n    tx.send(9);\n    match rx.recv() { Some(v) => println(v), None => println(0) }\n    let t = thread::spawnOS(move || { 7 });\n    println(t.join());\n    eprintln(\"to stderr\");\n    let o: Option<i32> = Some(3);\n    match o { Some(v) => println(v), None => println(0) }\n}\n"),
         ],
         "5\n9\n7\n3\n",
     );
@@ -1076,6 +1076,9 @@ fn example_packages_build_and_run() {
     let want = [
         ("inventory", "42\nitems, newest first:\nwasher\nnut\nbolt\n3\ndrop item washer\ndrop item nut\ndrop item bolt\n"),
         ("shapes", "27\n16\nright\nleft\n25\n"),
+        // Phase 14 M3: private fields, constructors, getters, builders, trait objects, helpers in a descendant module
+        ("bank", "7\n75\ntrue\nfalse\n2\n"),
+        ("store", "106\n207\n13\n"),
     ];
     for (name, out) in want {
         let o = mtnc().arg("run").arg(root.join(name)).output().unwrap();

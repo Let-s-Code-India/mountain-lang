@@ -8,6 +8,7 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn unique_dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("mtn_p14m0_{}_{}_{}", std::process::id(), tag, COUNTER.fetch_add(1, Ordering::SeqCst)));
+    let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
 }

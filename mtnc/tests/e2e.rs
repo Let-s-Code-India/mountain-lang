@@ -25,6 +25,8 @@ fn example(name: &str) -> PathBuf {
 fn scratch() -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("mtnc_e2e_{}_{}", std::process::id(), n));
+    // a directory left by an earlier process with the same pid must not leak files into this test
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
