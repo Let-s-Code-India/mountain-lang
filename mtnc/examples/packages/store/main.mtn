@@ -1,0 +1,8 @@
+use store::{Item, Kind, describe, total_of};
+fn main() {
+    let a = Item::new(1, Kind::Tool(5));
+    let b = Item::new(2, Kind::Food(3, 2));
+    println(describe(borrow a));
+    println(describe(borrow b));
+    println(total_of(a, b));
+}

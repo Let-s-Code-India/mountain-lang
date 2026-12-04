@@ -1,0 +1,9 @@
+pub enum Kind { Tool(i32), Food(i32, i32) }
+pub struct Item { id: i32, kind: Kind }
+impl Item {
+    pub fn new(id: i32, kind: Kind) -> Item { Item { id: id, kind: kind } }
+    pub fn id(borrow self) -> i32 { self.id }
+    pub fn price(borrow self) -> i32 { price::of(borrow self.kind) }
+}
+pub fn describe(i: borrow Item) -> i32 { i.id() * 100 + i.price() }
+pub fn total_of(a: Item, b: Item) -> i32 { a.price() + b.price() }
