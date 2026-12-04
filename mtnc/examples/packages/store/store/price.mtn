@@ -1,1 +1,3 @@
-
+use store::Kind;
+fn base(k: borrow Kind) -> i32 { match k { Kind::Tool(p) => p, Kind::Food(p, q) => p * q } }
+pub fn of(k: borrow Kind) -> i32 { base(k) + 1 }
