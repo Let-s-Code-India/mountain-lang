@@ -24,6 +24,7 @@ pub mod package;
 pub mod parser;
 pub mod semver;
 pub mod resolve;
+pub mod visibility;
 pub mod scope;
 pub mod token;
 pub mod toml;

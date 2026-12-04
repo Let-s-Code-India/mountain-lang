@@ -823,6 +823,7 @@ impl Ctx<'_> {
                 visibility: Visibility::Private,
             }),
             span: crate::token::Span { line: 0, col: 0 },
+            module: None,
         });
 
         // 4. The replacement `match` (Document 11 §3's shape).
@@ -1267,6 +1268,13 @@ pub fn desugar_actors(program: &mut Program) -> Vec<String> {
         .iter()
         .filter_map(|i| if let ItemKind::Actor(a) = &i.kind { Some(a.clone()) } else { None })
         .collect();
+    // the module an actor was written in; the items generated for it (whose handler bodies are the user's own
+    // code) belong to the same module, so the visibility checks cover them (Phase 14 M3)
+    let actor_modules: std::collections::HashMap<String, Option<std::sync::Arc<Vec<String>>>> = program
+        .items
+        .iter()
+        .filter_map(|i| if let ItemKind::Actor(a) = &i.kind { Some((a.name.clone(), i.module.clone())) } else { None })
+        .collect();
     if actors.is_empty() {
         return errors;
     }
@@ -1435,6 +1443,11 @@ pub fn desugar_actors(program: &mut Program) -> Vec<String> {
                 }
                 _ => {}
             }
+        }
+        let module = actor_modules.get(name).cloned().flatten();
+        let mut items = items;
+        for it in items.iter_mut() {
+            it.module = module.clone();
         }
         program.items.extend(items);
     }

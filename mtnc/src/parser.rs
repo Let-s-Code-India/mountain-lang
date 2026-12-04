@@ -287,7 +287,11 @@ impl Parser {
 
     fn parse_visibility(&mut self) -> ParseResult<Visibility> {
         if self.eat_kw(Keyword::Pub) {
-            if self.eat_delim(Delim::LParen) {
+            // `pub(word)` is the restricted form; `pub (i32, i32)` in a tuple struct is `pub` and a tuple type
+            let restricted = self.check_delim(Delim::LParen)
+                && matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(TokenKind::Ident(_)))
+                && matches!(self.tokens.get(self.pos + 2).map(|t| &t.kind), Some(TokenKind::Delim(Delim::RParen)));
+            if restricted && self.eat_delim(Delim::LParen) {
                 let word = self.expect_ident_or(&[])?;
                 self.expect_delim(Delim::RParen)?;
                 if word == "package" {
@@ -312,6 +316,7 @@ impl Parser {
                 attrs, visibility,
                 kind: ItemKind::TargetBlock(kind, block_items),
                 span,
+                module: None,
             });
         }
 
@@ -357,7 +362,7 @@ impl Parser {
             return self.error(format!("expected item, found {:?}", self.peek_kind()));
         };
 
-        Ok(Item { attrs, visibility, kind, span })
+        Ok(Item { attrs, visibility, kind, span, module: None })
     }
 
     fn parse_target_kind(&mut self) -> ParseResult<TargetKind> {
@@ -580,20 +585,25 @@ impl Parser {
         self.expect_kw(Keyword::Struct)?;
         let name = self.expect_word()?;
         let generics = self.parse_generic_params()?;
+        let mut tuple_vis: Vec<Visibility> = Vec::new();
         let body = if self.eat_delim(Delim::Semi) {
             StructBody::Unit
         } else if self.check_delim(Delim::LParen) {
             self.advance();
             let mut tys = Vec::new();
+            let mut tvis = Vec::new();
             if !self.check_delim(Delim::RParen) {
+                tvis.push(self.parse_visibility()?);
                 tys.push(self.parse_type()?);
                 while self.eat_delim(Delim::Comma) {
                     if self.check_delim(Delim::RParen) { break; }
+                    tvis.push(self.parse_visibility()?);
                     tys.push(self.parse_type()?);
                 }
             }
             self.expect_delim(Delim::RParen)?;
             self.expect_delim(Delim::Semi)?;
+            tuple_vis = tvis;
             StructBody::Tuple(tys)
         } else {
             self.expect_delim(Delim::LBrace)?;
@@ -610,7 +620,7 @@ impl Parser {
             self.expect_delim(Delim::RBrace)?;
             StructBody::Named(fields)
         };
-        Ok(StructDecl { name, generics, body })
+        Ok(StructDecl { name, generics, body, tuple_vis })
     }
 
     fn parse_enum_decl(&mut self) -> ParseResult<EnumDecl> {

@@ -25,7 +25,8 @@ use crate::ast::*;
 use crate::desugar::{block_children, expr_children, Child};
 use crate::known;
 use crate::token::{Keyword, Span};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::visibility::{accessible, advice, module_text, Members, MethodInfo, StructInfo};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub type DefId = usize;
 
@@ -61,10 +62,48 @@ enum ImportState {
 struct Import {
     segs: Vec<String>,
     name: String,
-    #[allow(dead_code)]
     vis: Visibility,
     span: Span,
     state: ImportState,
+    /// How widely the imported item is visible at its own declaration (the ceiling of a re-export; M3).
+    eff: u8,
+}
+
+/// One name found in a module: what it is, how it was declared, and where.
+struct Entry {
+    target: Target,
+    vis: Visibility,
+    /// visibility ceiling of what the entry stands for (an import: the narrowest link of its chain)
+    eff: u8,
+    /// "function", "struct", ..., "module" or "use declaration"
+    kind: &'static str,
+    owner: usize,
+    span: Span,
+}
+
+/// Where a name was written, for the place of an access error.
+#[derive(Clone, Copy)]
+enum Site {
+    /// a `use` declaration of module `m` at `span`
+    Use(usize, Span),
+    /// the item being walked (`cur_mod`, `cur_span`)
+    Body,
+}
+
+/// What a `pub` item's signature may mention (Document 15 §8.5): every type must be at least this visible.
+#[derive(Clone)]
+struct SigCtx {
+    rank: u8,
+    /// e.g. "the function `f`"
+    desc: String,
+    /// "pub" or "pub(package)"
+    word: &'static str,
+}
+
+struct MethodRec {
+    module: usize,
+    vis: Visibility,
+    span: Span,
 }
 
 pub struct Module {
@@ -75,8 +114,11 @@ pub struct Module {
     pub children: BTreeMap<String, usize>,
     pub defs: BTreeMap<String, DefId>,
     imports: Vec<Import>,
-    /// Written visibility of an inline `mod` (recorded for M3).
+    /// Written visibility of an inline `mod`; a file or directory module is `pub` (Document 15 §2.1: `use a::b::X`
+    /// reaches `a/b.mtn` from anywhere; what is hidden is the items inside).
     pub vis: Visibility,
+    /// The package this module belongs to (always 0 until dependencies arrive in M4).
+    pub package: usize,
 }
 
 pub struct Def {
@@ -86,6 +128,9 @@ pub struct Def {
     pub vis: Visibility,
     pub mangled: String,
     pub span: Span,
+    /// named fields (or `0`, `1`, .. of a tuple struct) with their written visibility
+    pub fields: Vec<(String, Visibility)>,
+    pub tuple: bool,
 }
 
 /// What stays after the pass: enough to demangle and to locate messages of later passes.
@@ -94,6 +139,8 @@ pub struct ResolveInfo {
     pub single_file: bool,
     /// module path -> file (an inline module reports the file of its enclosing file module)
     pub files: BTreeMap<Vec<String>, Option<String>>,
+    /// struct fields and inherent methods with their visibility (checked after the type checker; M3)
+    pub members: Members,
 }
 
 pub struct Resolved {
@@ -224,11 +271,32 @@ pub fn module_of_text(text: &str) -> Option<Vec<String>> {
 }
 
 impl ResolveInfo {
-    /// The file and module path of a diagnostic whose context (function name) is `ctx`.
-    pub fn locate(&self, ctx: &str) -> (Option<String>, Vec<String>) {
-        let path = module_of_text(ctx).unwrap_or_default();
+    /// The file of module `path` (inline modules report the file of their enclosing file module).
+    pub fn locate_module(&self, path: &[String]) -> (Option<String>, Vec<String>) {
+        let file = self.files.get(path).cloned().flatten().or_else(|| self.files.get(&Vec::new()).cloned().flatten());
+        (file, path.to_vec())
+    }
+
+    /// The file and module path of a diagnostic whose context (function name) is `ctx`; `None` when the context is a
+    /// method name that several modules declare (better to say nothing than to name the wrong file).
+    pub fn locate(&self, ctx: &str) -> Option<(Option<String>, Vec<String>)> {
+        let path = match module_of_text(ctx) {
+            Some(p) => p,
+            None => {
+                // an unmangled context: a root function, or a method (methods are not mangled)
+                let name = ctx.rsplit("::").next().unwrap_or(ctx);
+                let mut mods: BTreeSet<Vec<String>> = self.members.method_modules.get(name).cloned().unwrap_or_default();
+                if self.members.root_functions.contains(name) || mods.is_empty() {
+                    mods.insert(Vec::new());
+                }
+                if mods.len() != 1 {
+                    return None;
+                }
+                mods.into_iter().next().unwrap()
+            }
+        };
         let file = self.files.get(&path).cloned().flatten().or_else(|| self.files.get(&Vec::new()).cloned().flatten());
-        (file, path)
+        Some((file, path))
     }
 
     /// Demangles one diagnostic and, for a package, adds `--> file (module a::b)` to type and borrow errors.
@@ -240,7 +308,9 @@ impl ResolveInfo {
         for prefix in ["type error in `", "borrow error in `"] {
             if let Some(rest) = msg.strip_prefix(prefix) {
                 if let Some(end) = rest.find("`:") {
-                    let (file, path) = self.locate(&rest[..end]);
+                    let Some((file, path)) = self.locate(&rest[..end]) else {
+                        return format!("{}\n  --> (several modules declare a method of this name; the module is not known)", shown);
+                    };
                     let module = if path.is_empty() { "root module".to_string() } else { format!("module {}", path.join("::")) };
                     return match file {
                         Some(f) => format!("{}\n  --> {} ({})", shown, f, module),
@@ -272,6 +342,14 @@ struct Resolver {
     resolving_stack: Vec<(usize, usize)>,
     /// items kept per module (after `mod`/`use`/`import` are removed)
     kept: HashMap<usize, Vec<Item>>,
+    /// inherent methods per (type, method name), from every `impl` block (visibility checks, M3)
+    impl_methods: HashMap<(usize, String), Vec<MethodRec>>,
+    /// per type: method names that trait impls provide (not checked as inherent methods)
+    trait_provided: HashMap<usize, HashSet<String>>,
+    /// what the signature being walked may mention (None: no constraint)
+    sig: Option<SigCtx>,
+    mod_arcs: HashMap<usize, std::sync::Arc<Vec<String>>>,
+    method_mods: BTreeMap<String, BTreeSet<Vec<String>>>,
 }
 
 fn kind_of(k: &ItemKind) -> Option<(&'static str, &str)> {
@@ -319,6 +397,27 @@ fn contains_mangle_marker(name: &str) -> bool {
     (0..b.len().saturating_sub(2)).any(|i| b[i] == b'_' && b[i + 1] == b'M' && b[i + 2].is_ascii_digit())
 }
 
+/// The keyword that declares an item of this kind (for advice such as `pub fn f`).
+fn keyword_of(kind: &str) -> &'static str {
+    match kind {
+        "function" => "fn",
+        "struct" => "struct",
+        "enum" => "enum",
+        "trait" => "trait",
+        "constant" => "const",
+        "static" => "static",
+        "type alias" => "type",
+        "actor" => "actor",
+        "table" => "table",
+        "ui" => "ui",
+        "component" => "component",
+        "server" => "server",
+        "schema" => "schema",
+        "index" => "index",
+        _ => "item",
+    }
+}
+
 fn path_text(segs: &[String]) -> String {
     segs.join("::")
 }
@@ -340,6 +439,11 @@ impl Resolver {
             nested: Vec::new(),
             resolving_stack: Vec::new(),
             kept: HashMap::new(),
+            impl_methods: HashMap::new(),
+            trait_provided: HashMap::new(),
+            sig: None,
+            mod_arcs: HashMap::new(),
+            method_mods: BTreeMap::new(),
         }
     }
 
@@ -397,7 +501,7 @@ impl Resolver {
 
     fn new_module(&mut self, path: Vec<String>, file: Option<String>, parent: Option<usize>, inline: bool, vis: Visibility) -> usize {
         let id = self.modules.len();
-        self.modules.push(Module { path: path.clone(), file, parent, inline, children: BTreeMap::new(), defs: BTreeMap::new(), imports: Vec::new(), vis });
+        self.modules.push(Module { path: path.clone(), file, parent, inline, children: BTreeMap::new(), defs: BTreeMap::new(), imports: Vec::new(), vis, package: 0 });
         self.by_path.insert(path, id);
         id
     }
@@ -444,7 +548,7 @@ impl Resolver {
                         self.error_at(m, span, format!("the module `{}` is declared twice in {}: `mod {}` collides with {} (a module is a file, a directory or an inline `mod`, never two of them; Document 15 §8.2)", md.name, self.module_display(m), md.name, what));
                         continue;
                     }
-                    let child = self.new_module(path, None, Some(m), true, item.visibility.clone());
+                    let child = self.new_module(path, None, Some(m), true, item.visibility);
                     self.modules[m].children.insert(md.name.clone(), child);
                     let inner = self.collect(child, md.items);
                     self.kept.entry(child).or_default().extend(inner);
@@ -453,13 +557,13 @@ impl Resolver {
                     let vis = item.visibility.clone();
                     if u.items.is_empty() {
                         let name = u.alias.clone().unwrap_or_else(|| u.path.last().cloned().unwrap_or_default());
-                        self.modules[m].imports.push(Import { segs: u.path.clone(), name, vis, span, state: ImportState::Pending });
+                        self.modules[m].imports.push(Import { segs: u.path.clone(), name, vis, span, state: ImportState::Pending, eff: 2 });
                     } else {
                         for n in &u.items {
                             let mut segs = u.path.clone();
                             segs.push(n.name.clone());
                             let name = n.alias.clone().unwrap_or_else(|| n.name.clone());
-                            self.modules[m].imports.push(Import { segs, name, vis: vis.clone(), span, state: ImportState::Pending });
+                            self.modules[m].imports.push(Import { segs, name, vis: vis.clone(), span, state: ImportState::Pending, eff: 2 });
                         }
                     }
                 }
@@ -475,7 +579,7 @@ impl Resolver {
                 }
                 ItemKind::TargetBlock(kind, inner) => {
                     let inner = self.collect(m, inner);
-                    kept.push(Item { attrs: item.attrs, visibility: item.visibility, kind: ItemKind::TargetBlock(kind, inner), span });
+                    kept.push(Item { attrs: item.attrs, visibility: item.visibility, kind: ItemKind::TargetBlock(kind, inner), span, module: None });
                 }
                 ItemKind::Impl(_) => kept.push(item),
                 _ => {
@@ -486,7 +590,15 @@ impl Resolver {
                         }
                         let mangled = mangle(&self.modules[m].path, &name);
                         let id = self.defs.len();
-                        self.defs.push(Def { module: m, name: name.clone(), kind, vis: item.visibility.clone(), mangled: mangled.clone(), span });
+                        let (fields, tuple) = match &item.kind {
+                            ItemKind::Struct(s) => match &s.body {
+                                StructBody::Named(fs) => (fs.iter().map(|f| (f.name.clone(), f.visibility)).collect(), false),
+                                StructBody::Tuple(ts) => ((0..ts.len()).map(|i| (i.to_string(), s.tuple_vis.get(i).copied().unwrap_or(Visibility::Private))).collect(), true),
+                                StructBody::Unit => (Vec::new(), false),
+                            },
+                            _ => (Vec::new(), false),
+                        };
+                        self.defs.push(Def { module: m, name: name.clone(), kind, vis: item.visibility, mangled: mangled.clone(), span, fields, tuple });
                         // two items of one module with the same name are reported by the type checker as before;
                         // the first one is the one paths resolve to
                         self.modules[m].defs.entry(name).or_insert(id);
@@ -551,6 +663,71 @@ impl Resolver {
         None
     }
 
+    fn target_rank(&self, t: Target) -> u8 {
+        match t {
+            Target::Def(d) => self.defs[d].vis.rank(),
+            Target::Module(m) => self.modules[m].vis.rank(),
+        }
+    }
+
+    fn target_kind(&self, t: Target) -> (&'static str, Visibility) {
+        match t {
+            Target::Def(d) => (self.defs[d].kind, self.defs[d].vis),
+            Target::Module(m) => ("module", self.modules[m].vis),
+        }
+    }
+
+    /// Like `lookup_in_module`, but keeps what the visibility rules need to know about the entry.
+    fn lookup_entry(&mut self, m: usize, name: &str) -> Option<Entry> {
+        if let Some(&c) = self.modules[m].children.get(name) {
+            let v = self.modules[c].vis;
+            return Some(Entry { target: Target::Module(c), vis: v, eff: v.rank(), kind: "module", owner: m, span: Span { line: 0, col: 0 } });
+        }
+        if let Some(&d) = self.modules[m].defs.get(name) {
+            let df = &self.defs[d];
+            return Some(Entry { target: Target::Def(d), vis: df.vis, eff: df.vis.rank(), kind: df.kind, owner: m, span: df.span });
+        }
+        if let Some(idx) = self.modules[m].imports.iter().position(|i| i.name == name) {
+            let t = self.resolve_import(m, idx)?;
+            let imp = &self.modules[m].imports[idx];
+            return Some(Entry { target: t, vis: imp.vis, eff: imp.eff, kind: "use declaration", owner: m, span: imp.span });
+        }
+        None
+    }
+
+    /// May module `from` use `e`, found in module `e.owner` under the name `name` (written as `path`)?
+    /// Reports the violation (and returns false); resolution carries on either way, so one mistake gives one error.
+    fn check_access(&mut self, e: &Entry, name: &str, path: &str, from: usize, site: Site) -> bool {
+        let (opath, opkg) = (self.modules[e.owner].path.clone(), self.modules[e.owner].package);
+        let (fpath, fpkg) = (self.modules[from].path.clone(), self.modules[from].package);
+        if accessible(e.vis, &opath, opkg, &fpath, fpkg) {
+            return true;
+        }
+        let decl = match self.file_of(e.owner) {
+            Some(f) if !self.single && e.span.line > 0 => format!(" (declared in {}:{})", f, e.span),
+            _ => String::new(),
+        };
+        let kw = keyword_of(e.kind);
+        let msg = if e.kind == "use declaration" {
+            format!(
+                "`{}` is only a private `use` declaration of {}{}, so {} cannot reach it through the path `{}`; re-export it there with `pub use` / `pub(package) use`, or import the item itself (Document 15 §8.5)",
+                name, module_text(&opath), decl, module_text(&fpath), path
+            )
+        } else {
+            let written = if e.kind == "module" { format!("mod {}", name) } else { format!("{} {}", kw, name) };
+            format!(
+                "the {} `{}` is {} to {}{}, so {} cannot use it (path `{}`); {} (Document 15 §8.5)",
+                e.kind, name, e.vis.written(), module_text(&opath), decl, module_text(&fpath), path,
+                advice(e.vis, opkg == fpkg, &written)
+            )
+        };
+        match site {
+            Site::Use(m, span) => self.error_at(m, span, msg),
+            Site::Body => self.error(msg),
+        }
+        false
+    }
+
     fn lookup_in_module_no_imports(&self, m: usize, name: &str) -> Option<Target> {
         if let Some(&c) = self.modules[m].children.get(name) {
             return Some(Target::Module(c));
@@ -610,7 +787,20 @@ impl Resolver {
             return None;
         }
         match result {
-            Some(t) => {
+            Some((t, eff, kind, tvis)) => {
+                // a re-export may not be wider than the item (Document 15 §8.5)
+                let ivis = self.modules[m].imports[idx].vis;
+                if ivis.rank() > eff {
+                    let name = self.modules[m].imports[idx].name.clone();
+                    let narrower = if eff == 1 { "pub(package) use" } else { "use" };
+                    let what = if kind == "use declaration" { "the `use` declaration it names".to_string() } else { format!("the {}", kind) };
+                    let msg = format!(
+                        "`{} use {}` re-exports `{}` more widely than it is visible: {} is only {}; a re-export cannot be wider than the item itself (Document 15 §8.5); write `{} {}` or make the item `pub` first",
+                        ivis.written(), path_text(&segs), name, what, tvis.written(), narrower, path_text(&segs)
+                    );
+                    self.error_at(m, span, msg);
+                }
+                self.modules[m].imports[idx].eff = ivis.rank().min(eff);
                 self.modules[m].imports[idx].state = ImportState::Done(t);
                 Some(t)
             }
@@ -622,7 +812,7 @@ impl Resolver {
     }
 
     /// Resolves the path of a `use` declaration written in module `m`.
-    fn resolve_use_path(&mut self, m: usize, segs: &[String], span: Span) -> Option<Target> {
+    fn resolve_use_path(&mut self, m: usize, segs: &[String], span: Span) -> Option<(Target, u8, &'static str, Visibility)> {
         let text = path_text(segs);
         let first = &segs[0];
         if matches!(first.as_str(), "self" | "super" | "crate") {
@@ -651,6 +841,8 @@ impl Resolver {
         };
         let mut cur = t;
         let mut i = 1;
+        let (mut last_kind, mut last_vis) = self.target_kind(t);
+        let mut last_eff = self.target_rank(t);
         loop {
             match cur {
                 Target::Def(d) => {
@@ -664,15 +856,20 @@ impl Resolver {
                         self.error_at(m, span, msg);
                         return None;
                     }
-                    return Some(cur);
+                    return Some((cur, last_eff, last_kind, last_vis));
                 }
                 Target::Module(mm) => {
                     if i == segs.len() {
-                        return Some(cur);
+                        return Some((cur, last_eff, last_kind, last_vis));
                     }
-                    match self.lookup_in_module(mm, &segs[i]) {
-                        Some(n) => {
-                            cur = n;
+                    match self.lookup_entry(mm, &segs[i]) {
+                        Some(e) => {
+                            let upto = path_text(&segs[..=i]);
+                            self.check_access(&e, &segs[i], &upto, m, Site::Use(m, span));
+                            cur = e.target;
+                            last_eff = e.eff;
+                            last_kind = e.kind;
+                            last_vis = e.vis;
                             i += 1;
                         }
                         None => {
@@ -712,7 +909,7 @@ impl Resolver {
     /// Resolves a (possibly multi-segment) name written in the current module. `Some((mangled, consumed))` if
     /// the first `consumed` segments name the item `mangled`; `None` to leave the name as it is.
     /// `value` is true for an expression position.
-    fn resolve_segs(&mut self, segs: &[String], value: bool) -> Option<(String, usize)> {
+    fn resolve_segs(&mut self, segs: &[String], value: bool) -> Option<(String, usize, usize)> {
         let first = segs[0].as_str();
         let multi = segs.len() > 1;
         if multi && matches!(first, "self" | "super" | "crate") {
@@ -747,15 +944,25 @@ impl Resolver {
         let mut i = 1;
         loop {
             match cur {
-                Target::Def(d) => return Some((self.defs[d].mangled.clone(), i)),
+                Target::Def(d) => {
+                    if i < segs.len() {
+                        self.check_assoc(d, &segs[i], &path_text(segs));
+                    }
+                    if !value {
+                        self.check_sig(d);
+                    }
+                    return Some((self.defs[d].mangled.clone(), i, d));
+                }
                 Target::Module(mm) => {
                     if i == segs.len() {
                         self.error(format!("`{}` is a module, not {}", path_text(segs), if value { "a value" } else { "a type" }));
                         return None;
                     }
-                    match self.lookup_in_module(mm, &segs[i]) {
-                        Some(n) => {
-                            cur = n;
+                    match self.lookup_entry(mm, &segs[i]) {
+                        Some(e) => {
+                            let upto = path_text(&segs[..=i]);
+                            self.check_access(&e, &segs[i], &upto, from, Site::Body);
+                            cur = e.target;
                             i += 1;
                         }
                         None => {
@@ -769,16 +976,203 @@ impl Resolver {
         }
     }
 
-    fn resolve_type_name(&mut self, name: &mut String) {
+    /// `Type::name` where `name` is an inherent method (associated function) of the struct or enum `d`.
+    fn check_assoc(&mut self, d: usize, name: &str, path: &str) {
+        if !matches!(self.defs[d].kind, "struct" | "enum") {
+            return;
+        }
+        if self.trait_provided.get(&d).map_or(false, |s| s.contains(name)) {
+            return;
+        }
+        let Some(recs) = self.impl_methods.get(&(d, name.to_string())) else { return };
+        let from = self.cur_mod;
+        let (fpath, fpkg) = (self.modules[from].path.clone(), self.modules[from].package);
+        let mut shown: Option<(usize, Visibility, Span)> = None;
+        for rec in recs {
+            let (opath, opkg) = (&self.modules[rec.module].path, self.modules[rec.module].package);
+            if accessible(rec.vis, opath, opkg, &fpath, fpkg) {
+                return;
+            }
+            if shown.is_none() {
+                shown = Some((rec.module, rec.vis, rec.span));
+            }
+        }
+        let Some((om, vis, span)) = shown else { return };
+        let opath = self.modules[om].path.clone();
+        let decl = match self.file_of(om) {
+            Some(f) if !self.single => format!(" (declared in {}:{})", f, span),
+            _ => String::new(),
+        };
+        let same = self.modules[om].package == fpkg;
+        let msg = format!(
+            "the method `{}` of `{}` is {} to {}{}, so {} cannot call it (path `{}`); {} (Document 15 §8.5)",
+            name,
+            self.defs[d].name,
+            vis.written(),
+            module_text(&opath),
+            decl,
+            module_text(&fpath),
+            path,
+            advice(vis, same, &format!("fn {}", name))
+        );
+        self.error(msg);
+    }
+
+    /// A type named in a signature that must not expose less visible types (Document 15 §8.5).
+    fn check_sig(&mut self, d: usize) {
+        let Some(sig) = self.sig.clone() else { return };
+        let df = &self.defs[d];
+        if df.vis.rank() >= sig.rank {
+            return;
+        }
+        let (tvis, kind, name, module, span) = (df.vis, df.kind, df.name.clone(), df.module, df.span);
+        let opath = self.modules[module].path.clone();
+        let decl = match self.file_of(module) {
+            Some(f) if !self.single => format!(" (declared in {}:{})", f, span),
+            _ => String::new(),
+        };
+        let msg = format!(
+            "private type in public signature: {} is `{}` but mentions the {} `{}`, which is only {} to {}{}; make `{}` at least as visible ({}) or make the item that mentions it private (Document 15 §8.5)",
+            sig.desc,
+            sig.word,
+            kind,
+            name,
+            tvis.written(),
+            module_text(&opath),
+            decl,
+            name,
+            advice(tvis, true, &format!("{} {}", keyword_of(kind), name))
+        );
+        self.error(msg);
+    }
+
+    /// The definition `name` (as written in module `m`) stands for, without reporting anything.
+    fn find_def(&mut self, m: usize, name: &str) -> Option<usize> {
+        let segs: Vec<&str> = name.split("::").collect();
+        if self.is_generic(segs[0]) {
+            return None;
+        }
+        let mut cur = self.lookup_first(m, segs[0], true)?;
+        for s in &segs[1..] {
+            match cur {
+                Target::Module(mm) => cur = self.lookup_in_module(mm, s)?,
+                Target::Def(_) => return None,
+            }
+        }
+        match cur {
+            Target::Def(d) => Some(d),
+            Target::Module(_) => None,
+        }
+    }
+
+    /// Records the inherent methods and trait-provided method names of every `impl` block (before the walk).
+    fn index_impls(&mut self) {
+        fn impls<'a>(items: &'a [Item], out: &mut Vec<&'a Item>) {
+            for it in items {
+                match &it.kind {
+                    ItemKind::Impl(_) => out.push(it),
+                    ItemKind::TargetBlock(_, inner) => impls(inner, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut mods: Vec<usize> = self.kept.keys().copied().collect();
+        mods.sort();
+        for m in mods {
+            let items = self.kept.remove(&m).unwrap_or_default();
+            let mut found = Vec::new();
+            impls(&items, &mut found);
+            let mut work: Vec<(String, bool, Vec<(String, Visibility)>, Span)> = Vec::new();
+            for it in found {
+                if let ItemKind::Impl(im) = &it.kind {
+                    let fns: Vec<(String, Visibility)> = im.items.iter().filter_map(|ii| if let ImplItem::Fn(f) = ii { Some((f.name.clone(), f.visibility)) } else { None }).collect();
+                    work.push((im.target.name.clone(), im.trait_ref.is_some(), fns, it.span));
+                }
+            }
+            for (target, is_trait, fns, span) in work {
+                for (name, _) in &fns {
+                    self.method_mods.entry(name.clone()).or_default().insert(self.modules[m].path.clone());
+                }
+                let Some(d) = self.find_def(m, &target) else { continue };
+                for (name, vis) in fns {
+                    if is_trait {
+                        self.trait_provided.entry(d).or_default().insert(name);
+                    } else {
+                        self.impl_methods.entry((d, name)).or_default().push(MethodRec { module: m, vis, span });
+                    }
+                }
+            }
+            self.kept.insert(m, items);
+        }
+    }
+
+    fn module_arc(&mut self, m: usize) -> std::sync::Arc<Vec<String>> {
+        if let Some(a) = self.mod_arcs.get(&m) {
+            return a.clone();
+        }
+        let a = std::sync::Arc::new(self.modules[m].path.clone());
+        self.mod_arcs.insert(m, a.clone());
+        a
+    }
+
+    /// The signature rule for an item of visibility rank `rank` (nothing to check for a private item).
+    fn sig_ctx(rank: u8, desc: String) -> Option<SigCtx> {
+        if rank == 0 {
+            return None;
+        }
+        Some(SigCtx { rank, desc, word: if rank == 1 { "pub(package)" } else { "pub" } })
+    }
+
+    /// Reports `fields` of struct `d` that module `cur_mod` may not use (`what`: "constructed", "destructured").
+    fn check_fields(&mut self, d: usize, upto: Option<usize>, what: &str) {
+        let df = &self.defs[d];
+        let owner = df.module;
+        let (opath, opkg) = (self.modules[owner].path.clone(), self.modules[owner].package);
+        let from = self.cur_mod;
+        let (fpath, fpkg) = (self.modules[from].path.clone(), self.modules[from].package);
+        let tuple = df.tuple;
+        let bad: Vec<String> = df
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| upto.map_or(true, |n| *i < n))
+            .filter(|(_, (_, v))| !accessible(*v, &opath, opkg, &fpath, fpkg))
+            .map(|(_, (n, _))| if tuple { format!("`.{}`", n) } else { format!("`{}`", n) })
+            .collect();
+        if bad.is_empty() {
+            return;
+        }
+        let name = df.name.clone();
+        let span = df.span;
+        let decl = match self.file_of(owner) {
+            Some(f) if !self.single => format!(" (declared in {}:{})", f, span),
+            _ => String::new(),
+        };
+        let msg = format!(
+            "the {} `{}` has private field(s) {}{}, so it cannot be {} here ({}); add a `pub` constructor function to {} or make the field(s) `pub` / `pub(package)` (Document 15 §8.5)",
+            if tuple { "tuple struct" } else { "struct" },
+            name,
+            bad.join(", "),
+            decl,
+            what,
+            module_text(&fpath),
+            module_text(&opath)
+        );
+        self.error(msg);
+    }
+
+    fn resolve_type_name(&mut self, name: &mut String) -> Option<usize> {
         let segs: Vec<String> = name.split("::").map(|s| s.to_string()).collect();
-        if let Some((mangled, consumed)) = self.resolve_segs(&segs, false) {
+        if let Some((mangled, consumed, d)) = self.resolve_segs(&segs, false) {
             let mut out = mangled;
             for s in &segs[consumed..] {
                 out.push_str("::");
                 out.push_str(s);
             }
             *name = out;
+            return Some(d);
         }
+        None
     }
 
     // ---- walking items
@@ -877,8 +1271,9 @@ impl Resolver {
         }
     }
 
-    fn walk_fn(&mut self, f: &mut FnDecl) {
+    fn walk_fn(&mut self, f: &mut FnDecl, sig: Option<SigCtx>) {
         let saved = std::mem::replace(&mut self.cur_item, demangle(&f.name));
+        self.sig = sig;
         self.generics.push(Self::generic_names(&f.generics));
         self.walk_generics(&mut f.generics);
         self.walk_where(&mut f.where_clause);
@@ -891,6 +1286,7 @@ impl Resolver {
         if let Some(r) = &mut f.return_type {
             self.walk_type(r);
         }
+        self.sig = None;
         let mut frame: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
         frame.insert("self".to_string());
         self.locals.push(frame);
@@ -928,81 +1324,122 @@ impl Resolver {
             }
         }
         let name_for_ctx = kind_of(&item.kind).map(|(_, n)| demangle(n)).unwrap_or_default();
+        let ivis = item.visibility;
+        item.module = Some(self.module_arc(self.cur_mod));
+        let rank = ivis.rank();
         match &mut item.kind {
-            ItemKind::Fn(f) => self.walk_fn(f),
+            ItemKind::Fn(f) => {
+                let sig = Self::sig_ctx(rank, format!("the function `{}`", name_for_ctx));
+                self.walk_fn(f, sig)
+            }
             ItemKind::Struct(s) => {
-                self.cur_item = name_for_ctx;
+                self.cur_item = name_for_ctx.clone();
                 self.generics.push(Self::generic_names(&s.generics));
+                self.sig = Self::sig_ctx(rank, format!("the struct `{}`", name_for_ctx));
                 self.walk_generics(&mut s.generics);
                 match &mut s.body {
                     StructBody::Named(fs) => {
                         for f in fs.iter_mut() {
+                            self.sig = Self::sig_ctx(rank.min(f.visibility.rank()), format!("the field `{}` of the struct `{}`", f.name, name_for_ctx));
                             self.walk_type(&mut f.ty);
                         }
                     }
                     StructBody::Tuple(ts) => {
-                        for t in ts.iter_mut() {
+                        for (i, t) in ts.iter_mut().enumerate() {
+                            let fr = s.tuple_vis.get(i).map_or(0, |v| v.rank());
+                            self.sig = Self::sig_ctx(rank.min(fr), format!("the field `.{}` of the tuple struct `{}`", i, name_for_ctx));
                             self.walk_type(t);
                         }
                     }
                     StructBody::Unit => {}
                 }
+                self.sig = None;
                 self.generics.pop();
             }
             ItemKind::Enum(e) => {
-                self.cur_item = name_for_ctx;
+                self.cur_item = name_for_ctx.clone();
                 self.generics.push(Self::generic_names(&e.generics));
+                self.sig = Self::sig_ctx(rank, format!("the enum `{}`", name_for_ctx));
                 self.walk_generics(&mut e.generics);
                 for v in e.variants.iter_mut() {
                     for t in v.data.iter_mut() {
                         self.walk_type(t);
                     }
                 }
+                self.sig = None;
                 self.generics.pop();
             }
             ItemKind::Trait(t) => {
-                self.cur_item = name_for_ctx;
+                self.cur_item = name_for_ctx.clone();
                 self.generics.push(Self::generic_names(&t.generics));
+                self.sig = Self::sig_ctx(rank, format!("the trait `{}`", name_for_ctx));
                 self.walk_generics(&mut t.generics);
+                self.sig = None;
                 for ti in t.items.iter_mut() {
                     if let TraitItem::Fn(f) = ti {
-                        self.walk_fn(f);
+                        let sig = Self::sig_ctx(rank, format!("the method `{}` of the trait `{}`", f.name, name_for_ctx));
+                        self.walk_fn(f, sig);
                     }
                 }
                 self.generics.pop();
             }
             ItemKind::Impl(im) => {
                 self.cur_item = "impl".to_string();
+                // how visible the impl is: as visible as the narrower of its trait and its type
+                let cm = self.cur_mod;
+                let target_d = self.find_def(cm, &im.target.name);
+                let trait_d = im.trait_ref.as_ref().and_then(|t| self.find_def(cm, &t.name));
+                let rank_of = |s: &Self, d: Option<usize>| d.map_or(2, |d| s.defs[d].vis.rank());
+                let target_rank = rank_of(self, target_d);
+                let impl_rank = if im.trait_ref.is_some() { target_rank.min(rank_of(self, trait_d)) } else { target_rank };
+                let target_shown = demangle(&im.target.name);
                 self.generics.push(Self::generic_names(&im.generics));
+                self.sig = Self::sig_ctx(impl_rank, format!("the `impl` block for `{}`", target_shown));
                 self.walk_generics(&mut im.generics);
                 if let Some(t) = &mut im.trait_ref {
                     self.walk_type_ref(t);
                 }
                 self.walk_type_ref(&mut im.target);
                 self.walk_where(&mut im.where_clause);
+                self.sig = None;
+                let is_trait = im.trait_ref.is_some();
                 for ii in im.items.iter_mut() {
                     match ii {
-                        ImplItem::Fn(f) => self.walk_fn(f),
-                        ImplItem::AssocType(_, t) => self.walk_type(t),
+                        ImplItem::Fn(f) => {
+                            let r = if is_trait { impl_rank } else { impl_rank.min(f.visibility.rank()) };
+                            let sig = Self::sig_ctx(r, format!("the method `{}` of `{}`", f.name, target_shown));
+                            self.walk_fn(f, sig)
+                        }
+                        ImplItem::AssocType(_, t) => {
+                            self.sig = Self::sig_ctx(impl_rank, format!("the associated type of the `impl` block for `{}`", target_shown));
+                            self.walk_type(t);
+                            self.sig = None;
+                        }
                     }
                 }
                 self.generics.pop();
             }
             ItemKind::Const(c) => {
-                self.cur_item = name_for_ctx;
+                self.cur_item = name_for_ctx.clone();
+                self.sig = Self::sig_ctx(rank, format!("the constant `{}`", name_for_ctx));
                 self.walk_type(&mut c.ty);
+                self.sig = None;
                 self.walk_expr(&mut c.value);
             }
             ItemKind::Static(c) => {
-                self.cur_item = name_for_ctx;
+                self.cur_item = name_for_ctx.clone();
+                self.sig = Self::sig_ctx(rank, format!("the static `{}`", name_for_ctx));
                 self.walk_type(&mut c.ty);
+                self.sig = None;
                 self.walk_expr(&mut c.value);
             }
             ItemKind::TypeAlias(a) => {
-                self.cur_item = name_for_ctx;
+                self.cur_item = name_for_ctx.clone();
                 self.generics.push(Self::generic_names(&a.generics));
+                self.sig = Self::sig_ctx(rank, format!("the type alias `{}`", name_for_ctx));
                 self.walk_generics(&mut a.generics);
                 self.walk_type(&mut a.ty);
+                self.sig = None;
                 self.generics.pop();
             }
             ItemKind::Actor(a) => {
@@ -1036,7 +1473,7 @@ impl Resolver {
                         }
                         UiItem::Prop(p) => self.walk_type(&mut p.ty),
                         UiItem::Render(b) | UiItem::Mount(b) | UiItem::Unmount(b) => self.walk_block(b),
-                        UiItem::Fn(f) => self.walk_fn(f),
+                        UiItem::Fn(f) => self.walk_fn(f, None),
                     }
                 }
             }
@@ -1138,7 +1575,12 @@ impl Resolver {
             Pattern::Mut(n) => binds.push(n.clone()),
             Pattern::TupleStruct(name, subs) => {
                 if !self.is_nested(name) {
-                    self.resolve_type_name(name);
+                    if let Some(d) = self.resolve_type_name(name) {
+                        if self.defs[d].kind == "struct" && self.defs[d].tuple && !name.contains("::") {
+                            let n = subs.len();
+                            self.check_fields(d, Some(n), "destructured");
+                        }
+                    }
                 }
                 for s in subs.iter_mut() {
                     self.walk_pattern(s, binds);
@@ -1186,7 +1628,12 @@ impl Resolver {
                     let name = n.clone();
                     let from = self.cur_mod;
                     match self.lookup_first(from, &name, true) {
-                        Some(Target::Def(d)) => *n = self.defs[d].mangled.clone(),
+                        Some(Target::Def(d)) => {
+                            *n = self.defs[d].mangled.clone();
+                            if self.defs[d].kind == "struct" && self.defs[d].tuple {
+                                self.check_fields(d, None, "constructed");
+                            }
+                        }
                         Some(Target::Module(_)) => {
                             self.error(format!("`{}` is a module, not a value", name));
                         }
@@ -1195,7 +1642,10 @@ impl Resolver {
                 }
             }
             Expr::Path(segs) => {
-                if let Some((mangled, consumed)) = self.resolve_segs(segs, true) {
+                if let Some((mangled, consumed, d)) = self.resolve_segs(segs, true) {
+                    if consumed == segs.len() && self.defs[d].kind == "struct" && self.defs[d].tuple {
+                        self.check_fields(d, None, "constructed");
+                    }
                     let mut v = vec![mangled];
                     v.extend(segs[consumed..].iter().cloned());
                     if v.len() == 1 {
@@ -1206,7 +1656,10 @@ impl Resolver {
                 }
             }
             Expr::TurbofishPath { path, gens } => {
-                if let Some((mangled, consumed)) = self.resolve_segs(path, true) {
+                if let Some((mangled, consumed, d)) = self.resolve_segs(path, true) {
+                    if consumed == path.len() && self.defs[d].kind == "struct" && self.defs[d].tuple {
+                        self.check_fields(d, None, "constructed");
+                    }
                     let mut v = vec![mangled];
                     v.extend(path[consumed..].iter().cloned());
                     let shift = consumed - 1;
@@ -1242,7 +1695,11 @@ impl Resolver {
             }
             Expr::StructLit { name, fields, spread } => {
                 if !self.is_nested(name) && !self.is_generic(name) {
-                    self.resolve_type_name(name);
+                    if let Some(d) = self.resolve_type_name(name) {
+                        if self.defs[d].kind == "struct" {
+                            self.check_fields(d, None, "constructed");
+                        }
+                    }
                 }
                 for (_, x) in fields.iter_mut() {
                     self.walk_expr(x);
@@ -1451,6 +1908,7 @@ pub fn resolve(mut sources: Vec<ModuleSource>, opts: Options) -> Result<Resolved
     }
     r.check_declarations();
     r.resolve_all_imports();
+    r.index_impls();
     // walk every kept item, module by module in path order (root first)
     let order: Vec<usize> = r.by_path.values().copied().collect();
     let mut program = Program { items: Vec::new() };
@@ -1488,7 +1946,46 @@ pub fn resolve(mut sources: Vec<ModuleSource>, opts: Options) -> Result<Resolved
         }
         files.insert(m.path.clone(), file);
     }
-    Ok(Resolved { program, info: ResolveInfo { single_file: r.single, files } })
+    // what the post-type-check visibility pass needs (struct fields and inherent methods)
+    let mut members = Members::default();
+    for d in 0..r.defs.len() {
+        let df = &r.defs[d];
+        if df.kind == "struct" {
+            members.structs.insert(
+                df.mangled.clone(),
+                StructInfo {
+                    module: r.modules[df.module].path.clone(),
+                    package: r.modules[df.module].package,
+                    display: df.name.clone(),
+                    file: r.file_of(df.module),
+                    span: df.span,
+                    fields: df.fields.clone(),
+                    tuple: df.tuple,
+                },
+            );
+        }
+    }
+    let mut keys: Vec<&(usize, String)> = r.impl_methods.keys().collect();
+    keys.sort();
+    for k in keys {
+        let df = &r.defs[k.0];
+        for rec in &r.impl_methods[k] {
+            members.methods.entry((df.mangled.clone(), k.1.clone())).or_default().push(MethodInfo {
+                module: r.modules[rec.module].path.clone(),
+                package: r.modules[rec.module].package,
+                vis: rec.vis,
+                display_type: df.name.clone(),
+                file: r.file_of(rec.module),
+                span: rec.span,
+            });
+        }
+    }
+    for (d, names) in &r.trait_provided {
+        members.trait_methods.entry(r.defs[*d].mangled.clone()).or_default().extend(names.iter().cloned());
+    }
+    members.method_modules = r.method_mods.clone();
+    members.root_functions = r.modules[0].defs.iter().filter(|(_, d)| r.defs[**d].kind == "function").map(|(n, _)| n.clone()).collect();
+    Ok(Resolved { program, info: ResolveInfo { single_file: r.single, files, members } })
 }
 
 /// Convenience for a loose file: one root module.

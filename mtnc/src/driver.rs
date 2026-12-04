@@ -175,10 +175,10 @@ pub fn check_source(src: &str) -> Result<Checked, Vec<String>> {
 /// the file and the module path.
 pub fn check_unit(unit: Unit) -> Result<Checked, Vec<String>> {
     let info = unit.info.clone();
-    check_parsed(unit.program, unit.wants_async).map_err(|es| es.iter().map(|e| info.annotate(e)).collect())
+    check_parsed(unit.program, unit.wants_async, &unit.info).map_err(|es| es.iter().map(|e| info.annotate(e)).collect())
 }
 
-fn check_parsed(mut program: Program, wants_async_leaves: bool) -> Result<Checked, Vec<String>> {
+fn check_parsed(mut program: Program, wants_async_leaves: bool, info: &crate::resolve::ResolveInfo) -> Result<Checked, Vec<String>> {
     let drop_errors = crate::dropcheck::check(&program);
     if !drop_errors.is_empty() {
         return Err(drop_errors);
@@ -199,6 +199,8 @@ fn check_parsed(mut program: Program, wants_async_leaves: bool) -> Result<Checke
     let mut tc = TypeChecker::new();
     tc.check_program(&program);
     let mut errors: Vec<String> = tc.errors.iter().map(|e| e.to_string()).collect();
+    // Document 15 §8.5: field and method visibility needs the receiver types, so it runs right here
+    errors.extend(crate::visibility::check_members(&program, &tc, info));
     let mut bc = BorrowChecker::new();
     bc.set_owning_exprs(tc.owning_expr_addrs());
     bc.set_fn_exprs(tc.fn_expr_addrs());

@@ -25,13 +25,36 @@ pub struct Item {
     pub visibility: Visibility,
     pub kind: ItemKind,
     pub span: Span,
+    /// The module path the item was written in (set by the name-resolution pass, Phase 14 M3; `None` for items that
+    /// were never resolved, such as the compiler prelude and generated code: those are exempt from visibility checks).
+    pub module: Option<std::sync::Arc<Vec<String>>>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Visibility {
     Private,
     Pub,
     PubPackage,
+}
+
+impl Visibility {
+    /// 0 = private, 1 = `pub(package)`, 2 = `pub` (a wider visibility has a larger rank).
+    pub fn rank(self) -> u8 {
+        match self {
+            Visibility::Private => 0,
+            Visibility::PubPackage => 1,
+            Visibility::Pub => 2,
+        }
+    }
+
+    /// The word(s) as written before an item.
+    pub fn written(self) -> &'static str {
+        match self {
+            Visibility::Private => "private",
+            Visibility::PubPackage => "pub(package)",
+            Visibility::Pub => "pub",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -141,6 +164,9 @@ pub struct StructDecl {
     pub name: String,
     pub generics: GenericParams,
     pub body: StructBody,
+    /// Written visibility of each field of a tuple struct (`struct P(pub i32, i32);`); empty for the other forms
+    /// (Document 15 §8.5).
+    pub tuple_vis: Vec<Visibility>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
