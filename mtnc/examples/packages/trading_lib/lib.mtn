@@ -1,0 +1,27 @@
+// A small trading library: the public API is a flat facade over private modules (`pub use`).
+pub use book::Book;
+pub use book::add;
+pub use book::order::Order;
+pub use pricing::quote;
+
+// Strategies are written by the application: it implements this trait for its own types.
+pub trait Strategy {
+    fn score(borrow self, o: borrow Order) -> i32;
+}
+
+// A ready-made strategy.
+pub struct Flat { pub fee: i32 }
+
+impl Strategy for Flat {
+    fn score(borrow self, o: borrow Order) -> i32 { quote(o.price, o.qty) - self.fee }
+}
+
+// Generic over the strategy: the best score of all orders in the book.
+pub fn best<S: Strategy>(s: borrow S, b: borrow Book) -> i32 {
+    book::best_score(s, b)
+}
+
+// Only the modules of this package may call this one.
+pub(package) fn audit_tag() -> i32 { 1000 }
+
+pub fn tagged(n: i32) -> i32 { n + audit_tag() }

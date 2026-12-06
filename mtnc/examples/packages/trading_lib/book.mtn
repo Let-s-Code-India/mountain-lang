@@ -1,0 +1,31 @@
+use book::order::Order;
+
+pub struct Node { order: Order, next: Option<Box<Node>> }
+
+// The fields are private: an application builds a book through `empty` and `add`.
+pub struct Book { head: Option<Box<Node>>, count: i32 }
+
+impl Book {
+    pub fn empty() -> Book { Book { head: None, count: 0 } }
+    pub fn count(borrow self) -> i32 { self.count }
+}
+
+pub fn add(b: Book, o: Order) -> Book {
+    Book { head: Some(Box::new(Node { order: o, next: b.head })), count: b.count + 1 }
+}
+
+fn walk<S: Strategy>(s: borrow S, n: borrow Option<Box<Node>>) -> i32 {
+    match n {
+        Some(b) => {
+            let here = s.score(borrow b.order);
+            let rest = walk(s, borrow b.next);
+            if rest > here { rest } else { here }
+        }
+        None => 0 - 1000000,
+    }
+}
+
+// Visible to the other modules of this package only.
+pub(package) fn best_score<S: Strategy>(s: borrow S, b: borrow Book) -> i32 {
+    walk(s, borrow b.head)
+}
