@@ -2,6 +2,7 @@
 //! Programs are compiled with the real `mtnc` binary and run; outputs are asserted exactly.
 //! Rejection tests assert the specific message. Every temp path is unique (pid + counter).
 
+mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,7 +11,7 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn scratch() -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("mtnc_m1_{}_{}", std::process::id(), n));
+    let dir = common::fresh(std::env::temp_dir().join(format!("mtnc_m1_{}_{}", std::process::id(), n)));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }

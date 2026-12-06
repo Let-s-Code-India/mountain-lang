@@ -1,5 +1,6 @@
 //! Phase 14 M1: manifest (TOML subset + validation), semver and package discovery.
 //! Directories are per-call unique temp directories (pid + counter) and are removed afterwards.
+mod common;
 use mtnc::package::{self, DepSource, GitRef, PackageKind};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 struct Tmp(PathBuf);
 impl Tmp {
     fn new() -> Tmp {
-        let d = std::env::temp_dir().join(format!("mtn_p14m1_{}_{}", std::process::id(), COUNTER.fetch_add(1, Ordering::SeqCst)));
+        let d = common::fresh(std::env::temp_dir().join(format!("mtn_p14m1_{}_{}", std::process::id(), COUNTER.fetch_add(1, Ordering::SeqCst))));
         fs::create_dir_all(&d).unwrap();
         Tmp(d)
     }

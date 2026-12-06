@@ -2,6 +2,7 @@
 //! (`examples/concurrency/lockfree_stack.mtn`, `lockfree_queue.mtn`), their ABA tests and stress tests.
 //! Every program is built in its own unique directory and every run has a watchdog (a hang fails the test).
 //! There are no timing assertions; times are printed to stderr only.
+mod common;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn unique_dir(tag: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("mtn_p13m5_{}_{}_{}", std::process::id(), tag, COUNTER.fetch_add(1, Ordering::SeqCst)));
+    let d = common::fresh(std::env::temp_dir().join(format!("mtn_p13m5_{}_{}_{}", std::process::id(), tag, COUNTER.fetch_add(1, Ordering::SeqCst))));
     std::fs::create_dir_all(&d).unwrap();
     d
 }

@@ -1,5 +1,6 @@
 //! Phase 12 M6 — final integration tests (audit, load, IR, matrix gaps).
 #![allow(dead_code)]
+mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,7 +13,7 @@ fn mtnc() -> PathBuf {
 
 fn scratch(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let d = std::env::temp_dir().join(format!("mtn_m6_{}_{}_{}", tag, std::process::id(), n));
+    let d = common::fresh(std::env::temp_dir().join(format!("mtn_m6_{}_{}_{}", tag, std::process::id(), n)));
     std::fs::create_dir_all(&d).unwrap();
     d
 }

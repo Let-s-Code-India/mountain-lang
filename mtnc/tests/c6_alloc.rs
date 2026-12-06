@@ -1,4 +1,5 @@
 //! Phase 11c C6: `Allocator`, `Box<T, A>`, `@pack` / `@align(N)` (Doc 13 §3.2, §4).
+mod common;
 use mtnc::codegen::Options;
 use mtnc::driver;
 use std::process::Command;
@@ -7,7 +8,7 @@ use std::process::Command;
 static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn tmp(src: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("mtn_c6_{}_{}", std::process::id(), COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+    let dir = common::fresh(std::env::temp_dir().join(format!("mtn_c6_{}_{}", std::process::id(), COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst))));
     std::fs::create_dir_all(&dir).unwrap();
     let f = dir.join("p.mtn");
     std::fs::write(&f, src).unwrap();

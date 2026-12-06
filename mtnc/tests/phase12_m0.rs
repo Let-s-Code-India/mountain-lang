@@ -1,6 +1,7 @@
 //! Phase 12, milestone M0 (Document 12 §10.2, Document 25 §2.6): housekeeping that must be
 //! closed before any concurrency work. Sections: move-while-borrowed (Doc 6 §9.8).
 
+mod common;
 use mtnc::borrow::BorrowChecker;
 use mtnc::lexer;
 use mtnc::parser::parse_program;
@@ -143,7 +144,7 @@ fn mtnc() -> Command {
 }
 fn scratch() -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("mtnc_p12m0_{}_{}", std::process::id(), n));
+    let dir = common::fresh(std::env::temp_dir().join(format!("mtnc_p12m0_{}_{}", std::process::id(), n)));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }

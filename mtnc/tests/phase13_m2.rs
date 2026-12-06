@@ -1,12 +1,13 @@
 //! Phase 13 M2 round: the `Atomic<*mut T>` ruling, tuple structs, check/build agreement, and locks (Document 14 §6, §7, §9.1, §9.5).
 //! Every program is built in its own unique directory (AtomicUsize + pid), never shared between tests.
+mod common;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn unique_dir(tag: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("mtn_p13m2_{}_{}_{}", std::process::id(), tag, COUNTER.fetch_add(1, Ordering::SeqCst)));
+    let d = common::fresh(std::env::temp_dir().join(format!("mtn_p13m2_{}_{}_{}", std::process::id(), tag, COUNTER.fetch_add(1, Ordering::SeqCst))));
     std::fs::create_dir_all(&d).unwrap();
     d
 }

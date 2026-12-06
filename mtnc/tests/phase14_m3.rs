@@ -1,5 +1,6 @@
 //! Phase 14 M3: visibility (Document 15 §8.5). Each rule is tested through `mtnc check` AND `mtnc build`.
 //! Every package is built in its own unique temp directory (pid + counter) that is removed afterwards.
+mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,7 +19,7 @@ impl Drop for Tree {
 const MANIFEST: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
 
 fn tree(files: &[(&str, &str)]) -> Tree {
-    let d = std::env::temp_dir().join(format!("mtn_p14m3_{}_{}", std::process::id(), COUNTER.fetch_add(1, Ordering::SeqCst)));
+    let d = common::fresh(std::env::temp_dir().join(format!("mtn_p14m3_{}_{}", std::process::id(), COUNTER.fetch_add(1, Ordering::SeqCst))));
     fs::create_dir_all(&d).unwrap();
     let t = Tree(d);
     if !files.iter().any(|(n, _)| *n == "mountain.toml") {
@@ -567,7 +568,7 @@ fn generated_code_is_never_refused() {
 #[test]
 fn single_files_without_inline_mods_are_unaffected() {
     // one module sees all its own items
-    let dir = std::env::temp_dir().join(format!("mtn_p14m3_single_{}_{}", std::process::id(), COUNTER.fetch_add(1, Ordering::SeqCst)));
+    let dir = common::fresh(std::env::temp_dir().join(format!("mtn_p14m3_single_{}_{}", std::process::id(), COUNTER.fetch_add(1, Ordering::SeqCst))));
     fs::create_dir_all(&dir).unwrap();
     let t = Tree(dir);
     write(&t.0, "one.mtn", "struct P { x: i32 }\nimpl P { fn get(borrow self) -> i32 { self.x } }\nfn hidden() -> i32 { 3 }\nfn main() { let p = P { x: 4 }; println(p.get() + hidden() + p.x); }\n");
@@ -578,7 +579,7 @@ fn single_files_without_inline_mods_are_unaffected() {
 
 #[test]
 fn single_file_inline_mods_are_checked_too() {
-    let dir = std::env::temp_dir().join(format!("mtn_p14m3_inl_{}_{}", std::process::id(), COUNTER.fetch_add(1, Ordering::SeqCst)));
+    let dir = common::fresh(std::env::temp_dir().join(format!("mtn_p14m3_inl_{}_{}", std::process::id(), COUNTER.fetch_add(1, Ordering::SeqCst))));
     fs::create_dir_all(&dir).unwrap();
     let t = Tree(dir);
     write(&t.0, "one.mtn", "mod m { fn hidden() -> i32 { 3 }\n pub fn open() -> i32 { hidden() } }\nfn main() { println(m::hidden()); }\n");

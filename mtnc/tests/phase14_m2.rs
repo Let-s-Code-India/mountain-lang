@@ -1,5 +1,6 @@
 //! Phase 14 M2: the module tree and name resolution inside one package.
 //! Every package is built in its own unique temp directory (pid + counter) that is removed afterwards.
+mod common;
 use mtnc::resolve::{demangle, mangle};
 use std::collections::BTreeSet;
 use std::fs;
@@ -20,7 +21,7 @@ impl Drop for Tree {
 const MANIFEST: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
 
 fn tree(files: &[(&str, &str)]) -> Tree {
-    let d = std::env::temp_dir().join(format!("mtn_p14m2_{}_{}", std::process::id(), COUNTER.fetch_add(1, Ordering::SeqCst)));
+    let d = common::fresh(std::env::temp_dir().join(format!("mtn_p14m2_{}_{}", std::process::id(), COUNTER.fetch_add(1, Ordering::SeqCst))));
     fs::create_dir_all(&d).unwrap();
     let t = Tree(d);
     if !files.iter().any(|(n, _)| *n == "mountain.toml") {
@@ -734,16 +735,6 @@ fn library_package_builds_with_the_documented_message() {
 }
 
 #[test]
-fn dependencies_are_gated_until_m4() {
-    let t = tree(&[("mountain.toml", "[package]\nname = \"app\"\nversion = \"1.0.0\"\n[dependencies]\nhelper = { path = \"../helper\" }\n"), ("main.mtn", "fn main() {}\n")]);
-    for cmd in ["check", "build", "run"] {
-        let o = mtnc().arg(cmd).arg(&t.0).output().unwrap();
-        assert!(!o.status.success(), "{}", cmd);
-        assert!(text(&o).contains("not yet supported by codegen — Phase 14"), "{}: {}", cmd, text(&o));
-    }
-}
-
-#[test]
 fn check_on_a_directory_without_manifest_walks_files_and_packages() {
     let t = tree(&[
         ("mountain.toml", "[package]\nname = \"outer\"\nversion = \"1.0.0\"\n"),
@@ -1079,9 +1070,13 @@ fn example_packages_build_and_run() {
         // Phase 14 M3: private fields, constructors, getters, builders, trait objects, helpers in a descendant module
         ("bank", "7\n75\ntrue\nfalse\n2\n"),
         ("store", "106\n207\n13\n"),
+        // Phase 14 M4: a binary with a path dependency (`trading_lib`), `pub use` facade, `pub(package)` helper,
+        // generics and a trait implemented in the application; its `mountain.lock` is committed
+        ("trading_app", "3\n85\n127\n1003\ndrop order gear\ndrop order nut\ndrop order bolt\n"),
     ];
     for (name, out) in want {
-        let o = mtnc().arg("run").arg(root.join(name)).output().unwrap();
+        // `--locked`: the committed mountain.lock (where there is one) must be current, and nothing is written
+        let o = mtnc().arg("run").arg(root.join(name)).arg("--locked").output().unwrap();
         assert!(o.status.success(), "{}: {}", name, text(&o));
         assert_eq!(String::from_utf8_lossy(&o.stdout), out, "{}", name);
         // `mtnc run` of a package leaves nothing behind in the package directory
