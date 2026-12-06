@@ -1,1 +1,23 @@
+// A binary that uses the `trading_lib` library: its facade, a generic function, and a trait that the
+// application implements for its own type.
+import trading_lib;
+use trading_lib::{Book, Order, Strategy};
 
+struct Aggressive { bonus: i32 }
+
+impl Strategy for Aggressive {
+    fn score(borrow self, o: borrow Order) -> i32 { o.qty * 3 + self.bonus }
+}
+
+fn main() {
+    let mut book = Book::empty();
+    book = trading_lib::add(book, Order::new(String::from("bolt"), 5, 10));
+    book = trading_lib::add(book, Order::new(String::from("nut"), 2, 40));
+    book = trading_lib::add(book, Order::new(String::from("gear"), 30, 3));
+    println(book.count());
+    let flat = trading_lib::Flat { fee: 5 };
+    println(trading_lib::best(borrow flat, borrow book));
+    let aggressive = Aggressive { bonus: 7 };
+    println(trading_lib::best(borrow aggressive, borrow book));
+    println(trading_lib::tagged(book.count()));
+}

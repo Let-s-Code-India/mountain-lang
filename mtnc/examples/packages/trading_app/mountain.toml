@@ -1,0 +1,6 @@
+[package]
+name = "trading_app"
+version = "0.1.0"
+
+[dependencies]
+trading_lib = { path = "../trading_lib", version = "0.4.0" }
