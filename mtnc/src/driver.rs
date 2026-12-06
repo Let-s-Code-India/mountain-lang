@@ -107,64 +107,81 @@ fn lex_and_parse(src: &str, file: Option<&str>) -> Result<(Program, bool), Vec<S
 /// A loose `.mtn` file: a package with one root module.
 pub fn load_single(src: &str) -> Result<Unit, Vec<String>> {
     let (program, wants_async) = lex_and_parse(src, None)?;
-    let r = crate::resolve::resolve_single(program, "", Vec::new())?;
+    let r = crate::resolve::resolve_single(program, "")?;
     Ok(Unit { program: r.program, wants_async, info: r.info })
 }
 
-/// A package directory (already discovered by `package::load_package`): every module file is parsed, then
-/// the name-resolution pass builds the flat program. All errors of all files are returned together.
-pub fn load_package_unit(pkg: &crate::package::Package) -> Result<Unit, Vec<String>> {
+/// The package in `root` and all its dependencies (Document 15 §8.6, §8.11): every module of every package is
+/// parsed, then one name-resolution pass builds the flat program. All errors of all files are returned together.
+/// `locked` is `--locked`: `mountain.lock` must be current (it is written when missing or stale otherwise).
+pub fn load_project_unit(root: &std::path::Path, locked: bool) -> Result<(Unit, crate::project::ProjectPackage), Vec<String>> {
     use crate::package::PackageKind;
-    // temporary gate, removed in M4 (dependencies are built there)
-    if !pkg.manifest.dependencies.is_empty() {
-        let names: Vec<String> = pkg.manifest.dependencies.iter().map(|d| format!("`{}`", d.name)).collect();
-        return Err(vec![format!("error: the package `{}` lists dependencies in `[dependencies]` ({}): not yet supported by codegen — Phase 14 (dependencies are built in milestone M4)", pkg.manifest.name, names.join(", "))]);
-    }
-    let mut sources = Vec::new();
+    let project = crate::project::load_project(root)?;
+    crate::project::sync_lock(&project, root, locked)?;
     let mut errors = Vec::new();
     let mut wants_async = false;
-    let mut files: Vec<(Vec<String>, Option<String>)> = vec![(Vec::new(), Some(pkg.root_file.clone()))];
-    for m in &pkg.modules {
-        files.push((m.path.clone(), m.file.clone()));
-    }
-    for (path, file) in files {
-        let items = match &file {
-            None => Vec::new(),
-            Some(f) => {
-                let full = pkg.root.join(f);
-                match std::fs::read_to_string(&full) {
-                    Err(e) => {
-                        errors.push(format!("error: could not read {}: {}", f, e));
-                        continue;
-                    }
-                    Ok(src) => match lex_and_parse(&src, Some(f)) {
-                        Ok((p, wa)) => {
-                            wants_async |= wa;
-                            p.items
-                        }
-                        Err(mut e) => {
-                            errors.append(&mut e);
-                            continue;
-                        }
-                    },
-                }
+    let mut units: Vec<crate::resolve::PackageUnit> = Vec::new();
+    for (k, pp) in project.packages.iter().enumerate() {
+        let pkg = &pp.pkg;
+        let label = |f: &str| -> String {
+            if k == 0 {
+                f.to_string()
+            } else {
+                format!("package `{}` ({}) {}", pkg.manifest.name, pp.rel, f)
             }
         };
-        sources.push(crate::resolve::ModuleSource { path, file, items });
+        let mut files: Vec<(Vec<String>, Option<String>)> = vec![(Vec::new(), Some(pkg.root_file.clone()))];
+        for m in &pkg.modules {
+            files.push((m.path.clone(), m.file.clone()));
+        }
+        let mut sources = Vec::new();
+        for (path, file) in files {
+            let items = match &file {
+                None => Vec::new(),
+                Some(f) => {
+                    let full = pkg.root.join(f);
+                    let shown = label(f);
+                    match std::fs::read_to_string(&full) {
+                        Err(e) => {
+                            errors.push(format!("error: could not read {}: {}", shown, e));
+                            continue;
+                        }
+                        Ok(src) => match lex_and_parse(&src, Some(&shown)) {
+                            Ok((p, wa)) => {
+                                wants_async |= wa;
+                                p.items
+                            }
+                            Err(mut e) => {
+                                errors.append(&mut e);
+                                continue;
+                            }
+                        },
+                    }
+                }
+            };
+            sources.push(crate::resolve::ModuleSource { path, file: file.map(|f| label(&f)), items });
+        }
+        units.push(crate::resolve::PackageUnit {
+            name: pkg.manifest.name.clone(),
+            ident: pkg.manifest.name.replace('-', "_"),
+            display: pp.rel.clone(),
+            sources,
+            deps: pp.deps.clone(),
+        });
     }
     if !errors.is_empty() {
         return Err(errors);
     }
-    let deps: Vec<String> = pkg.manifest.dependencies.iter().map(|d| d.ident.clone()).collect();
-    let r = crate::resolve::resolve(sources, crate::resolve::Options { single_file: false, dependencies: deps })?;
+    let r = crate::resolve::resolve_packages(units, false)?;
+    let root_pkg = &project.packages[0];
     // a binary package needs `fn main` in its root module
-    if pkg.kind == PackageKind::Binary {
+    if root_pkg.pkg.kind == PackageKind::Binary {
         let has_main = r.program.items.iter().any(|i| matches!(&i.kind, crate::ast::ItemKind::Fn(f) if f.name == "main"));
         if !has_main {
-            return Err(vec![format!("error: the binary package `{}` has no `fn main` in {} (a binary package starts at `fn main` of its root module; Document 15 §8.2)", pkg.manifest.name, pkg.root_file)]);
+            return Err(vec![format!("error: the binary package `{}` has no `fn main` in {} (a binary package starts at `fn main` of its root module; Document 15 §8.2)", root_pkg.pkg.manifest.name, root_pkg.pkg.root_file)]);
         }
     }
-    Ok(Unit { program: r.program, wants_async, info: r.info })
+    Ok((Unit { program: r.program, wants_async, info: r.info }, root_pkg.clone()))
 }
 
 pub fn check_source(src: &str) -> Result<Checked, Vec<String>> {

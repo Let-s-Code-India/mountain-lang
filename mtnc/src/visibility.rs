@@ -25,21 +25,59 @@ use crate::token::Span;
 use crate::types::{GenericArg, Ty, TypeChecker};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// May code in module `from` (of package `from_pkg`) use something declared in module `owner` with visibility `vis`?
-pub fn accessible(vis: Visibility, owner: &[String], owner_pkg: usize, from: &[String], from_pkg: usize) -> bool {
-    match vis {
-        Visibility::Pub => true,
-        Visibility::PubPackage => owner_pkg == from_pkg,
-        Visibility::Private => owner_pkg == from_pkg && from.starts_with(owner),
+/// The package a global module path belongs to: dependency packages live below a first segment `@<ident>` (a
+/// name no user can write), the package being built has none.
+pub fn package_of(path: &[String]) -> Option<&str> {
+    path.first().and_then(|s| s.strip_prefix('@'))
+}
+
+/// The module path inside its package (the `@ident` segment removed).
+pub fn local_path(path: &[String]) -> &[String] {
+    if package_of(path).is_some() {
+        &path[1..]
+    } else {
+        path
     }
 }
 
-/// `module `a::b`` or `the root module`.
+/// `a::b` (the path inside the package; empty for the root module).
+pub fn local_text(path: &[String]) -> String {
+    local_path(path).join("::")
+}
+
+pub fn same_package(a: &[String], b: &[String]) -> bool {
+    package_of(a) == package_of(b)
+}
+
+/// May code in module `from` use something declared in module `owner` with visibility `vis`? Paths are global
+/// (see `package_of`); the package is part of the path, so a second package needs nothing more here.
+pub fn accessible(vis: Visibility, owner: &[String], from: &[String]) -> bool {
+    match vis {
+        Visibility::Pub => true,
+        Visibility::PubPackage => same_package(owner, from),
+        Visibility::Private => same_package(owner, from) && from.starts_with(owner),
+    }
+}
+
+/// `module `a::b``, `the root module`, or (a dependency) `module `a::b` of package `x``.
 pub fn module_text(path: &[String]) -> String {
-    if path.is_empty() {
-        "the root module".to_string()
-    } else {
-        format!("module `{}`", path.join("::"))
+    let local = local_path(path);
+    match (package_of(path), local.is_empty()) {
+        (None, true) => "the root module".to_string(),
+        (None, false) => format!("module `{}`", local.join("::")),
+        (Some(p), true) => format!("the root module of package `{}`", p),
+        (Some(p), false) => format!("module `{}` of package `{}`", local.join("::"), p),
+    }
+}
+
+/// How a declaration's visibility is worded in a "cannot use" message. Across packages `pub(package)` and
+/// private items are both "visible only inside package `x`" (or inside the module).
+pub fn scope_text(vis: Visibility, owner: &[String], cross_package: bool) -> String {
+    match (vis, package_of(owner)) {
+        (Visibility::PubPackage, Some(p)) if cross_package => format!("`pub(package)`, visible only inside package `{}`", p),
+        (Visibility::PubPackage, None) if cross_package => "`pub(package)`, visible only inside its own package".to_string(),
+        (Visibility::Pub, _) => "pub".to_string(),
+        (v, _) => format!("{} to {}", v.written(), module_text(owner)),
     }
 }
 
@@ -174,10 +212,10 @@ impl<'a> MemberCheck<'a> {
         for n in receiver_names(t) {
             let Some(si) = self.members.structs.get(&n) else { continue };
             let Some((_, vis)) = si.fields.iter().find(|(f, _)| f == field) else { return };
-            if accessible(*vis, &si.module, si.package, &self.module, 0) {
+            if accessible(*vis, &si.module, &self.module) {
                 return;
             }
-            let same_pkg = si.package == 0;
+            let same_pkg = same_package(&si.module, &self.module);
             let decl = match &si.file {
                 Some(f) if !self.info.single_file => format!(" (declared in {}:{})", f, si.span),
                 _ => String::new(),
@@ -185,10 +223,9 @@ impl<'a> MemberCheck<'a> {
             let shown = if si.tuple { format!("field `{}` of the tuple struct `{}`", field, si.display) } else { format!("field `{}` of the struct `{}`", field, si.display) };
             let how = advice(*vis, same_pkg, &if si.tuple { "<type>".to_string() } else { format!("{}: <type>", field) });
             self.errors.push(format!(
-                "error: the {} is {} to {}{}, so {} cannot read or write it; {} in the declaration (Document 15 §8.5) --> {}",
+                "error: the {} is {}{}, so {} cannot read or write it; {} in the declaration (Document 15 §8.5) --> {}",
                 shown,
-                vis.written(),
-                module_text(&si.module),
+                scope_text(*vis, &si.module, !same_pkg),
                 decl,
                 module_text(&self.module),
                 how,
@@ -201,12 +238,13 @@ impl<'a> MemberCheck<'a> {
     fn method(&mut self, recv: &Expr, name: &str) {
         let Some(t) = self.tc.type_of(recv) else { return };
         for n in receiver_names(t) {
-            if self.members.trait_methods.get(&n).map_or(false, |s| s.contains(name)) {
-                return;
-            }
+            // the type checker resolves a call to the inherent method when the type has one of that name (inherent
+            // methods come before trait methods), so that is the method whose visibility counts; a call that
+            // resolves to a trait method (no inherent one of that name, or through `dyn Trait` / a bound) finds
+            // no entry in `members.methods` and is as visible as the trait
             let Some(list) = self.members.methods.get(&(n.clone(), name.to_string())) else { continue };
             // every `impl` block that declares the method must refuse; if one of them allows it, the call is fine
-            if list.iter().any(|m| accessible(m.vis, &m.module, m.package, &self.module, 0)) {
+            if list.iter().any(|m| accessible(m.vis, &m.module, &self.module)) {
                 return;
             }
             let m = &list[0];
@@ -214,13 +252,13 @@ impl<'a> MemberCheck<'a> {
                 Some(f) if !self.info.single_file => format!(" (declared in {}:{})", f, m.span),
                 _ => String::new(),
             };
-            let how = advice(m.vis, m.package == 0, &format!("fn {}", name));
+            let same_pkg = same_package(&m.module, &self.module);
+            let how = advice(m.vis, same_pkg, &format!("fn {}", name));
             self.errors.push(format!(
-                "error: the method `{}` of `{}` is {} to {}{}, so {} cannot call it; {} (Document 15 §8.5) --> {}",
+                "error: the method `{}` of `{}` is {}{}, so {} cannot call it; {} (Document 15 §8.5) --> {}",
                 name,
                 m.display_type,
-                m.vis.written(),
-                module_text(&m.module),
+                scope_text(m.vis, &m.module, !same_pkg),
                 decl,
                 module_text(&self.module),
                 how,
@@ -232,11 +270,9 @@ impl<'a> MemberCheck<'a> {
 }
 
 fn short_module(path: &[String]) -> String {
-    if path.is_empty() {
-        "root module".to_string()
-    } else {
-        format!("module {}", path.join("::"))
-    }
+    let local = local_path(path);
+    let base = if local.is_empty() { "root module".to_string() } else { format!("module {}", local.join("::")) };
+    base
 }
 
 /// Field reads/writes/borrows and method calls of the (already type-checked) program that the visibility rules

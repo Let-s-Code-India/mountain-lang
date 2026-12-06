@@ -11,7 +11,7 @@
 
 use mtnc::codegen::Options;
 use mtnc::driver;
-use mtnc::package::{self, PackageKind};
+use mtnc::package::PackageKind;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -54,8 +54,8 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!("Usage: mtnc check [path]");
-    eprintln!("       mtnc build [path] [-o <out>] [--release] [--emit-ir]");
-    eprintln!("       mtnc run   [path] [--release]");
+    eprintln!("       mtnc build [path] [-o <out>] [--release] [--emit-ir] [--locked]");
+    eprintln!("       mtnc run   [path] [--release] [--locked]");
     eprintln!("       (path: a package directory, a .mtn file, or a directory; default: .)");
     eprintln!("       mtnc --version");
 }
@@ -68,27 +68,22 @@ fn report(path: &Path, errors: &[String]) {
 }
 
 /// Loads and checks the package in `dir`; prints every diagnostic. `Ok(name)` if it is clean.
-fn check_package_dir(dir: &Path) -> Result<(String, PackageKind), ()> {
-    let pkg = match package::load_package(dir) {
-        Ok(p) => p,
-        Err(errs) => {
-            for e in errs {
-                eprintln!("error: {}", e);
-            }
-            return Err(());
-        }
-    };
-    let name = pkg.manifest.name.clone();
-    let kind = pkg.kind;
-    let unit = match driver::load_package_unit(&pkg) {
+fn check_package_dir(dir: &Path, locked: bool) -> Result<(String, PackageKind), ()> {
+    let (unit, root) = match driver::load_project_unit(dir, locked) {
         Ok(u) => u,
         Err(errs) => {
             for e in errs {
-                eprintln!("{}", e);
+                if e.starts_with("error:") {
+                    eprintln!("{}", e);
+                } else {
+                    eprintln!("error: {}", e);
+                }
             }
             return Err(());
         }
     };
+    let name = root.pkg.manifest.name.clone();
+    let kind = root.pkg.kind;
     match driver::check_unit(unit) {
         Ok(_) => Ok((name, kind)),
         Err(errs) => {
@@ -103,7 +98,12 @@ fn check_package_dir(dir: &Path) -> Result<(String, PackageKind), ()> {
 
 /// `mtnc check`: front end only.
 fn cmd_check(args: &[String]) -> ExitCode {
-    let root = match args.first() {
+    let locked = args.iter().any(|a| a == "--locked");
+    if let Some(bad) = args.iter().find(|a| a.starts_with('-') && *a != "--locked") {
+        eprintln!("mtnc check: unknown option '{}'", bad);
+        return ExitCode::FAILURE;
+    }
+    let root = match args.iter().find(|a| !a.starts_with('-')) {
         Some(p) => PathBuf::from(p),
         None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
@@ -131,7 +131,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
     for (path, is_package) in &units {
         if *is_package {
             packages += 1;
-            match check_package_dir(path) {
+            match check_package_dir(path, locked) {
                 Ok((name, kind)) => {
                     println!("mtnc check: {} `{}` checked, 0 errors", if kind == PackageKind::Binary { "package" } else { "library" }, name);
                 }
@@ -206,10 +206,12 @@ fn cmd_build(args: &[String], run: bool) -> ExitCode {
     let mut out: Option<PathBuf> = None;
     let mut opts = Options::default();
     let mut emit_ir = false;
+    let mut locked = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--release" => opts.release = true,
+            "--locked" => locked = true,
             "--emit-ir" => emit_ir = true,
             "-o" => {
                 i += 1;
@@ -232,7 +234,7 @@ fn cmd_build(args: &[String], run: bool) -> ExitCode {
     }
     let input = input.unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     if input.is_dir() && input.join("mountain.toml").is_file() {
-        return build_package(&input, name, run, out, &opts, emit_ir, args);
+        return build_package(&input, name, run, out, &opts, emit_ir, args, locked);
     }
     let source_path = if input.is_dir() { input.join("main.mtn") } else { input.clone() };
     let src = match fs::read_to_string(&source_path) {
@@ -295,34 +297,29 @@ fn finish_build(exe: &Path, run: bool, args: &[String]) -> ExitCode {
 }
 
 /// `mtnc build|run` of a package directory.
-fn build_package(dir: &Path, name: &str, run: bool, out: Option<PathBuf>, opts: &Options, emit_ir: bool, args: &[String]) -> ExitCode {
-    let pkg = match package::load_package(dir) {
-        Ok(p) => p,
-        Err(errs) => {
-            for e in errs {
-                eprintln!("error: {}", e);
-            }
-            return ExitCode::FAILURE;
-        }
-    };
-    let unit = match driver::load_package_unit(&pkg) {
+fn build_package(dir: &Path, name: &str, run: bool, out: Option<PathBuf>, opts: &Options, emit_ir: bool, args: &[String], locked: bool) -> ExitCode {
+    let (unit, root) = match driver::load_project_unit(dir, locked) {
         Ok(u) => u,
         Err(errs) => {
             for e in errs {
-                eprintln!("{}", e);
+                if e.starts_with("error:") {
+                    eprintln!("{}", e);
+                } else {
+                    eprintln!("error: {}", e);
+                }
             }
             eprintln!("mtnc {}: aborting, no executable produced", name);
             return ExitCode::FAILURE;
         }
     };
-    if pkg.kind == PackageKind::Library {
+    if root.pkg.kind == PackageKind::Library {
         if run {
-            eprintln!("mtnc run: `{}` is a library (lib.mtn) and has no `fn main`; there is nothing to run", pkg.manifest.name);
+            eprintln!("mtnc run: `{}` is a library (lib.mtn) and has no `fn main`; there is nothing to run", root.pkg.manifest.name);
             return ExitCode::FAILURE;
         }
         return match driver::check_unit(unit) {
             Ok(_) => {
-                println!("library `{}` checked (no executable; `.mtnlib` artifacts arrive with Phase 24)", pkg.manifest.name);
+                println!("library `{}` checked (no executable; `.mtnlib` artifacts arrive with Phase 24)", root.pkg.manifest.name);
                 ExitCode::SUCCESS
             }
             Err(errs) => {
@@ -356,7 +353,7 @@ fn build_package(dir: &Path, name: &str, run: bool, out: Option<PathBuf>, opts: 
                 eprintln!("mtnc build: could not create {}: {}", t.display(), e);
                 return ExitCode::FAILURE;
             }
-            t.join(&pkg.manifest.name)
+            t.join(&root.pkg.manifest.name)
         }
     };
     if let Err(errs) = driver::build_executable_unit(unit, &exe, opts) {

@@ -21,6 +21,7 @@ pub mod known;
 pub mod lexer;
 pub mod mono;
 pub mod package;
+pub mod project;
 pub mod parser;
 pub mod semver;
 pub mod resolve;

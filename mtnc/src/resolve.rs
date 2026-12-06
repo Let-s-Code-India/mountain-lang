@@ -25,7 +25,7 @@ use crate::ast::*;
 use crate::desugar::{block_children, expr_children, Child};
 use crate::known;
 use crate::token::{Keyword, Span};
-use crate::visibility::{accessible, advice, module_text, Members, MethodInfo, StructInfo};
+use crate::visibility::{accessible, advice, local_path, local_text, module_text, package_of, same_package, scope_text, Members, MethodInfo, StructInfo};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub type DefId = usize;
@@ -38,11 +38,25 @@ pub struct ModuleSource {
     pub items: Vec<Item>,
 }
 
-pub struct Options {
-    /// A loose `.mtn` file: one root module, and a `use` of an unknown module gets the "create a mountain.toml" hint.
-    pub single_file: bool,
-    /// The identifiers of the packages listed in `[dependencies]` (an `import` of one is gated until M4).
-    pub dependencies: Vec<String>,
+/// One package of the build (Phase 14 M4). Index 0 of the list given to `resolve_packages` is the package being
+/// built (its modules keep their paths); every other package lives below the global path segment `@<ident>`.
+pub struct PackageUnit {
+    /// the name in `[package]` (may contain `-`)
+    pub name: String,
+    /// the identifier form of the name (`-` -> `_`); the mangling and the `@` path segment use it
+    pub ident: String,
+    /// how the package's location is shown (`../lib`)
+    pub display: String,
+    pub sources: Vec<ModuleSource>,
+    /// `[dependencies]`: identifier an `import` uses -> index of the package in the list
+    pub deps: BTreeMap<String, usize>,
+}
+
+/// What the resolver remembers about each package.
+struct PkgRec {
+    name: String,
+    root_module: usize,
+    deps: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +81,8 @@ struct Import {
     state: ImportState,
     /// How widely the imported item is visible at its own declaration (the ceiling of a re-export; M3).
     eff: u8,
+    /// an `import` of a dependency package (already resolved; `use` paths may start at it)
+    is_pkg: bool,
 }
 
 /// One name found in a module: what it is, how it was declared, and where.
@@ -117,7 +133,7 @@ pub struct Module {
     /// Written visibility of an inline `mod`; a file or directory module is `pub` (Document 15 §2.1: `use a::b::X`
     /// reaches `a/b.mtn` from anywhere; what is hidden is the items inside).
     pub vis: Visibility,
-    /// The package this module belongs to (always 0 until dependencies arrive in M4).
+    /// Index of the package this module belongs to (0 = the package being built).
     pub package: usize,
 }
 
@@ -154,12 +170,24 @@ pub fn mangle(module_path: &[String], name: &str) -> String {
     if module_path.is_empty() {
         return name.to_string();
     }
-    let mut s = String::with_capacity(name.len() + 8);
+    let mut s = String::with_capacity(name.len() + 12);
     s.push_str(name);
-    s.push_str("_M");
-    for seg in module_path {
-        s.push_str(&seg.len().to_string());
-        s.push_str(seg);
+    let local = match package_of(module_path) {
+        Some(pkg) => {
+            // an item of a dependency package: `_Q<len><package identifier>`, then its modules
+            s.push_str("_Q");
+            s.push_str(&pkg.len().to_string());
+            s.push_str(pkg);
+            &module_path[1..]
+        }
+        None => module_path,
+    };
+    if !local.is_empty() {
+        s.push_str("_M");
+        for seg in local {
+            s.push_str(&seg.len().to_string());
+            s.push_str(seg);
+        }
     }
     s
 }
@@ -168,29 +196,17 @@ fn is_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
-/// Parses a mangled name at the start of `s` (which begins at the item name). Returns
-/// (item name, module path, bytes consumed) if `s` starts with one.
-fn parse_mangled(s: &str) -> Option<(String, Vec<String>, usize)> {
-    let b = s.as_bytes();
-    // the item name runs up to the first `_M<digit>`
-    let mut i = 0;
-    let name_end = loop {
-        if i + 2 >= b.len() {
-            return None;
-        }
-        if b[i] == b'_' && b[i + 1] == b'M' && b[i + 2].is_ascii_digit() {
-            break i;
-        }
-        if !is_ident_char(b[i] as char) {
-            return None;
-        }
-        i += 1;
-    };
-    if name_end == 0 {
-        return None;
+fn marker_at(b: &[u8], i: usize) -> Option<u8> {
+    if i + 2 < b.len() && b[i] == b'_' && (b[i + 1] == b'M' || b[i + 1] == b'Q') && b[i + 2].is_ascii_digit() {
+        Some(b[i + 1])
+    } else {
+        None
     }
-    let mut pos = name_end + 2;
-    let mut segs: Vec<String> = Vec::new();
+}
+
+/// Parses `<len><segment>` pairs starting at `pos`; returns the segments and the new position.
+fn parse_segments(s: &str, mut pos: usize, segs: &mut Vec<String>) -> usize {
+    let b = s.as_bytes();
     loop {
         let mut j = pos;
         while j < b.len() && b[j].is_ascii_digit() {
@@ -203,7 +219,7 @@ fn parse_mangled(s: &str) -> Option<(String, Vec<String>, usize)> {
             Ok(n) => n,
             Err(_) => break,
         };
-        if n == 0 || j + n > b.len() {
+        if n == 0 || j + n > b.len() || !s.is_char_boundary(j + n) {
             break;
         }
         let seg = &s[j..j + n];
@@ -213,15 +229,63 @@ fn parse_mangled(s: &str) -> Option<(String, Vec<String>, usize)> {
         segs.push(seg.to_string());
         pos = j + n;
     }
-    if segs.is_empty() {
+    pos
+}
+
+/// Parses a mangled name at the start of `s` (which begins at the item name). Returns
+/// (item name, global module path, bytes consumed) if `s` starts with one.
+fn parse_mangled(s: &str) -> Option<(String, Vec<String>, usize)> {
+    let b = s.as_bytes();
+    // the item name runs up to the first `_M<digit>` / `_Q<digit>`
+    let mut i = 0;
+    let (name_end, marker) = loop {
+        if i + 2 >= b.len() {
+            return None;
+        }
+        if let Some(m) = marker_at(b, i) {
+            break (i, m);
+        }
+        if !is_ident_char(b[i] as char) {
+            return None;
+        }
+        i += 1;
+    };
+    if name_end == 0 {
         return None;
+    }
+    let mut pos = name_end + 2;
+    let mut segs: Vec<String> = Vec::new();
+    if marker == b'Q' {
+        // package identifier: `<len><ident>`
+        let mut j = pos;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        let n: usize = s[pos..j].parse().ok()?;
+        if n == 0 || j + n > b.len() || !s.is_char_boundary(j + n) {
+            return None;
+        }
+        let ident = &s[j..j + n];
+        if !crate::package::valid_module_name(ident) {
+            return None;
+        }
+        segs.push(format!("@{}", ident));
+        pos = j + n;
+        if marker_at(b, pos) == Some(b'M') {
+            pos = parse_segments(s, pos + 2, &mut segs);
+        }
+    } else {
+        pos = parse_segments(s, pos, &mut segs);
+        if segs.is_empty() {
+            return None;
+        }
     }
     Some((s[..name_end].to_string(), segs, pos))
 }
 
 /// Replaces every mangled name in `text` by its source form (`helper_M7network` -> `network::helper`).
 pub fn demangle(text: &str) -> String {
-    if !text.contains("_M") {
+    if !text.contains("_M") && !text.contains("_Q") {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
@@ -233,7 +297,8 @@ pub fn demangle(text: &str) -> String {
         let prev_is_ident = k > 0 && is_ident_char(chars[k - 1].1);
         if !prev_is_ident && (c.is_ascii_alphabetic() || c == '_') {
             if let Some((name, segs, used)) = parse_mangled(&text[bi..]) {
-                out.push_str(&segs.join("::"));
+                let shown: Vec<String> = segs.iter().map(|x| x.strip_prefix('@').unwrap_or(x).to_string()).collect();
+                out.push_str(&shown.join("::"));
                 out.push_str("::");
                 out.push_str(&name);
                 // skip `used` bytes
@@ -255,13 +320,13 @@ pub fn module_of_text(text: &str) -> Option<Vec<String>> {
     let b = text.as_bytes();
     let mut i = 0;
     while i + 2 < b.len() {
-        if b[i] == b'_' && b[i + 1] == b'M' && b[i + 2].is_ascii_digit() {
+        if marker_at(b, i).is_some() {
             // find the start of the identifier
-            let mut s = i;
-            while s > 0 && is_ident_char(b[s - 1] as char) {
-                s -= 1;
+            let mut st = i;
+            while st > 0 && is_ident_char(b[st - 1] as char) {
+                st -= 1;
             }
-            if let Some((_, segs, _)) = parse_mangled(&text[s..]) {
+            if let Some((_, segs, _)) = parse_mangled(&text[st..]) {
                 return Some(segs);
             }
         }
@@ -273,8 +338,13 @@ pub fn module_of_text(text: &str) -> Option<Vec<String>> {
 impl ResolveInfo {
     /// The file of module `path` (inline modules report the file of their enclosing file module).
     pub fn locate_module(&self, path: &[String]) -> (Option<String>, Vec<String>) {
-        let file = self.files.get(path).cloned().flatten().or_else(|| self.files.get(&Vec::new()).cloned().flatten());
-        (file, path.to_vec())
+        (self.file_of_path(path), path.to_vec())
+    }
+
+    /// The file of module `path`; a pure namespace directory falls back to the root file of its package.
+    fn file_of_path(&self, path: &[String]) -> Option<String> {
+        let root: Vec<String> = if package_of(path).is_some() { path[..1].to_vec() } else { Vec::new() };
+        self.files.get(path).cloned().flatten().or_else(|| self.files.get(&root).cloned().flatten())
     }
 
     /// The file and module path of a diagnostic whose context (function name) is `ctx`; `None` when the context is a
@@ -295,7 +365,7 @@ impl ResolveInfo {
                 mods.into_iter().next().unwrap()
             }
         };
-        let file = self.files.get(&path).cloned().flatten().or_else(|| self.files.get(&Vec::new()).cloned().flatten());
+        let file = self.file_of_path(&path);
         Some((file, path))
     }
 
@@ -311,7 +381,7 @@ impl ResolveInfo {
                     let Some((file, path)) = self.locate(&rest[..end]) else {
                         return format!("{}\n  --> (several modules declare a method of this name; the module is not known)", shown);
                     };
-                    let module = if path.is_empty() { "root module".to_string() } else { format!("module {}", path.join("::")) };
+                    let module = if local_path(&path).is_empty() { "root module".to_string() } else { format!("module {}", local_text(&path)) };
                     return match file {
                         Some(f) => format!("{}\n  --> {} ({})", shown, f, module),
                         None => format!("{}\n  --> ({})", shown, module),
@@ -331,7 +401,7 @@ struct Resolver {
     by_path: BTreeMap<Vec<String>, usize>,
     errors: Vec<String>,
     single: bool,
-    deps: Vec<String>,
+    pkgs: Vec<PkgRec>,
     // walking state
     cur_mod: usize,
     cur_span: Span,
@@ -394,7 +464,7 @@ fn set_name(k: &mut ItemKind, new: String) {
 
 fn contains_mangle_marker(name: &str) -> bool {
     let b = name.as_bytes();
-    (0..b.len().saturating_sub(2)).any(|i| b[i] == b'_' && b[i + 1] == b'M' && b[i + 2].is_ascii_digit())
+    (0..b.len().saturating_sub(2)).any(|i| marker_at(b, i).is_some())
 }
 
 /// The keyword that declares an item of this kind (for advice such as `pub fn f`).
@@ -423,14 +493,14 @@ fn path_text(segs: &[String]) -> String {
 }
 
 impl Resolver {
-    fn new(single: bool, deps: Vec<String>) -> Resolver {
+    fn new(single: bool) -> Resolver {
         Resolver {
             modules: Vec::new(),
             defs: Vec::new(),
             by_path: BTreeMap::new(),
             errors: Vec::new(),
             single,
-            deps,
+            pkgs: Vec::new(),
             cur_mod: 0,
             cur_span: Span { line: 0, col: 0 },
             cur_item: String::new(),
@@ -454,7 +524,7 @@ impl Resolver {
             return format!("{}", self.cur_span);
         }
         let md = &self.modules[m];
-        let module = if md.path.is_empty() { "root module".to_string() } else { format!("module {}", md.path.join("::")) };
+        let module = if local_path(&md.path).is_empty() { "root module".to_string() } else { format!("module {}", local_text(&md.path)) };
         match self.file_of(m) {
             Some(f) => format!("{}:{} ({})", f, self.cur_span, module),
             None => format!("{} ({})", self.cur_span, module),
@@ -489,19 +559,14 @@ impl Resolver {
     }
 
     fn module_display(&self, m: usize) -> String {
-        let p = &self.modules[m].path;
-        if p.is_empty() {
-            "the root module".to_string()
-        } else {
-            format!("module `{}`", p.join("::"))
-        }
+        module_text(&self.modules[m].path)
     }
 
     // ---- module tree
 
-    fn new_module(&mut self, path: Vec<String>, file: Option<String>, parent: Option<usize>, inline: bool, vis: Visibility) -> usize {
+    fn new_module(&mut self, path: Vec<String>, file: Option<String>, parent: Option<usize>, inline: bool, vis: Visibility, package: usize) -> usize {
         let id = self.modules.len();
-        self.modules.push(Module { path: path.clone(), file, parent, inline, children: BTreeMap::new(), defs: BTreeMap::new(), imports: Vec::new(), vis, package: 0 });
+        self.modules.push(Module { path: path.clone(), file, parent, inline, children: BTreeMap::new(), defs: BTreeMap::new(), imports: Vec::new(), vis, package });
         self.by_path.insert(path, id);
         id
     }
@@ -512,7 +577,8 @@ impl Resolver {
             return id;
         }
         let parent = self.ensure_module(&path[..path.len() - 1]);
-        let id = self.new_module(path.to_vec(), None, Some(parent), false, Visibility::Pub);
+        let pkg = self.modules[parent].package;
+        let id = self.new_module(path.to_vec(), None, Some(parent), false, Visibility::Pub, pkg);
         self.modules[parent].children.insert(path[path.len() - 1].clone(), id);
         id
     }
@@ -548,7 +614,8 @@ impl Resolver {
                         self.error_at(m, span, format!("the module `{}` is declared twice in {}: `mod {}` collides with {} (a module is a file, a directory or an inline `mod`, never two of them; Document 15 §8.2)", md.name, self.module_display(m), md.name, what));
                         continue;
                     }
-                    let child = self.new_module(path, None, Some(m), true, item.visibility);
+                    let pkg = self.modules[m].package;
+                    let child = self.new_module(path, None, Some(m), true, item.visibility, pkg);
                     self.modules[m].children.insert(md.name.clone(), child);
                     let inner = self.collect(child, md.items);
                     self.kept.entry(child).or_default().extend(inner);
@@ -557,24 +624,34 @@ impl Resolver {
                     let vis = item.visibility.clone();
                     if u.items.is_empty() {
                         let name = u.alias.clone().unwrap_or_else(|| u.path.last().cloned().unwrap_or_default());
-                        self.modules[m].imports.push(Import { segs: u.path.clone(), name, vis, span, state: ImportState::Pending, eff: 2 });
+                        self.modules[m].imports.push(Import { segs: u.path.clone(), name, vis, span, state: ImportState::Pending, eff: 2, is_pkg: false });
                     } else {
                         for n in &u.items {
                             let mut segs = u.path.clone();
                             segs.push(n.name.clone());
                             let name = n.alias.clone().unwrap_or_else(|| n.name.clone());
-                            self.modules[m].imports.push(Import { segs, name, vis: vis.clone(), span, state: ImportState::Pending, eff: 2 });
+                            self.modules[m].imports.push(Import { segs, name, vis: vis.clone(), span, state: ImportState::Pending, eff: 2, is_pkg: false });
                         }
                     }
                 }
                 ItemKind::Import(i) => {
                     let ident = i.name.replace('-', "_");
+                    let pkg = self.modules[m].package;
                     if self.single {
                         self.error_at(m, span, format!("`import {};` needs a package: create a `mountain.toml` next to the file and list `{}` in `[dependencies]` (Document 15 §8.6)", i.name, i.name));
-                    } else if !self.deps.contains(&ident) {
-                        self.error_at(m, span, format!("`import {};`: `{}` is not listed in `[dependencies]` of mountain.toml (Document 15 §8.6)", i.name, i.name));
+                    } else if let Some(&target) = self.pkgs[pkg].deps.get(&ident) {
+                        let name = match &i.alias {
+                            Some(a) => a.clone(),
+                            None => ident.clone(),
+                        };
+                        if i.alias.is_some() {
+                            self.check_module_name(m, &name, span);
+                        }
+                        let root = self.pkgs[target].root_module;
+                        self.modules[m].imports.push(Import { segs: vec![ident], name, vis: Visibility::Private, span, state: ImportState::Done(Target::Module(root)), eff: 0, is_pkg: true });
                     } else {
-                        self.error_at(m, span, format!("`import {};` is not yet supported by codegen — Phase 14 (dependencies are built in milestone M4)", i.name));
+                        let manifest = if pkg == 0 { "mountain.toml".to_string() } else { format!("the mountain.toml of package `{}`", self.pkgs[pkg].name) };
+                        self.error_at(m, span, format!("`import {};`: `{}` is not listed in `[dependencies]` of {}; add `{} = {{ path = \"...\" }}` there (Document 15 §8.6)", i.name, i.name, manifest, i.name));
                     }
                 }
                 ItemKind::TargetBlock(kind, inner) => {
@@ -586,7 +663,7 @@ impl Resolver {
                     if let Some((kind, name)) = kind_of(&item.kind) {
                         let name = name.to_string();
                         if contains_mangle_marker(&name) {
-                            self.error_at(m, span, format!("reserved name: `{}` contains `_M` followed by a digit, which the compiler uses to name the items of modules; rename it", name));
+                            self.error_at(m, span, format!("reserved name: `{}` contains `_M` or `_Q` followed by a digit, which the compiler uses to name the items of modules and packages; rename it", name));
                         }
                         let mangled = mangle(&self.modules[m].path, &name);
                         let id = self.defs.len();
@@ -631,7 +708,7 @@ impl Resolver {
             for imp in &md.imports {
                 if let Some((what, _)) = seen.get(&imp.name) {
                     let msg = if *what == "an import" {
-                        format!("`{}` is imported twice in {}: two `use` declarations bring in the same name (rename one with `as`; Document 15 §8.4)", imp.name, self.module_display(m))
+                        format!("`{}` is imported twice in {}: two `use`/`import` declarations bring in the same name (rename one with `as`; Document 15 §8.4)", imp.name, self.module_display(m))
                     } else if *what == "a module" {
                         format!("`{}` is imported by this `use` but a module `{}` already exists in {}; there is no shadowing between them (rename the import with `as`; Document 15 §8.4)", imp.name, imp.name, self.module_display(m))
                     } else {
@@ -698,27 +775,35 @@ impl Resolver {
     /// May module `from` use `e`, found in module `e.owner` under the name `name` (written as `path`)?
     /// Reports the violation (and returns false); resolution carries on either way, so one mistake gives one error.
     fn check_access(&mut self, e: &Entry, name: &str, path: &str, from: usize, site: Site) -> bool {
-        let (opath, opkg) = (self.modules[e.owner].path.clone(), self.modules[e.owner].package);
-        let (fpath, fpkg) = (self.modules[from].path.clone(), self.modules[from].package);
-        if accessible(e.vis, &opath, opkg, &fpath, fpkg) {
+        let opath = self.modules[e.owner].path.clone();
+        let fpath = self.modules[from].path.clone();
+        if accessible(e.vis, &opath, &fpath) {
             return true;
         }
+        let same_pkg = same_package(&opath, &fpath);
         let decl = match self.file_of(e.owner) {
             Some(f) if !self.single && e.span.line > 0 => format!(" (declared in {}:{})", f, e.span),
             _ => String::new(),
         };
         let kw = keyword_of(e.kind);
         let msg = if e.kind == "use declaration" {
-            format!(
-                "`{}` is only a private `use` declaration of {}{}, so {} cannot reach it through the path `{}`; re-export it there with `pub use` / `pub(package) use`, or import the item itself (Document 15 §8.5)",
-                name, module_text(&opath), decl, module_text(&fpath), path
-            )
+            if e.vis == Visibility::PubPackage {
+                format!(
+                    "`{}` is a `pub(package) use` declaration of {}{}, visible only inside its own package, so {} cannot reach it through the path `{}`; re-export it with `pub use` (Document 15 §8.5)",
+                    name, module_text(&opath), decl, module_text(&fpath), path
+                )
+            } else {
+                format!(
+                    "`{}` is only a private `use` declaration of {}{}, so {} cannot reach it through the path `{}`; re-export it there with `pub use` / `pub(package) use`, or import the item itself (Document 15 §8.5)",
+                    name, module_text(&opath), decl, module_text(&fpath), path
+                )
+            }
         } else {
             let written = if e.kind == "module" { format!("mod {}", name) } else { format!("{} {}", kw, name) };
             format!(
-                "the {} `{}` is {} to {}{}, so {} cannot use it (path `{}`); {} (Document 15 §8.5)",
-                e.kind, name, e.vis.written(), module_text(&opath), decl, module_text(&fpath), path,
-                advice(e.vis, opkg == fpkg, &written)
+                "the {} `{}` is {}{}, so {} cannot use it (path `{}`); {} (Document 15 §8.5)",
+                e.kind, name, scope_text(e.vis, &opath, !same_pkg), decl, module_text(&fpath), path,
+                advice(e.vis, same_pkg, &written)
             )
         };
         match site {
@@ -726,6 +811,14 @@ impl Resolver {
             Site::Body => self.error(msg),
         }
         false
+    }
+
+    /// An `import` of a package written in module `m` under `name` (a `use` path may start at it).
+    fn pkg_import(&self, m: usize, name: &str) -> Option<Target> {
+        self.modules[m].imports.iter().find(|i| i.is_pkg && i.name == name).and_then(|i| match i.state {
+            ImportState::Done(t) => Some(t),
+            _ => None,
+        })
     }
 
     fn lookup_in_module_no_imports(&self, m: usize, name: &str) -> Option<Target> {
@@ -740,7 +833,7 @@ impl Resolver {
     fn lookup_first(&mut self, from: usize, name: &str, with_imports: bool) -> Option<Target> {
         let mut m = from;
         loop {
-            let found = if with_imports { self.lookup_in_module(m, name) } else { self.lookup_in_module_no_imports(m, name) };
+            let found = if with_imports { self.lookup_in_module(m, name) } else { self.lookup_in_module_no_imports(m, name).or_else(|| self.pkg_import(m, name)) };
             if found.is_some() {
                 return found;
             }
@@ -753,7 +846,8 @@ impl Resolver {
             }
         }
         // the package root: a top-level module or an item of the root module
-        self.lookup_in_module_no_imports(0, name)
+        let root = self.pkgs[self.modules[from].package].root_module;
+        self.lookup_in_module_no_imports(root, name)
     }
 
     fn resolve_import(&mut self, m: usize, idx: usize) -> Option<Target> {
@@ -876,8 +970,8 @@ impl Resolver {
                             if self.errors.iter().any(|e| e.contains("cycle of imports") && e.contains(&text)) {
                                 return None;
                             }
-                            let mp = self.modules[mm].path.join("::");
-                            self.error_at(m, span, format!("`use {}`: there is no item or module `{}` in module `{}`", text, segs[i], mp));
+                            let mp = module_text(&self.modules[mm].path);
+                            self.error_at(m, span, format!("`use {}`: there is no item or module `{}` in {}", text, segs[i], mp));
                             return None;
                         }
                     }
@@ -966,8 +1060,8 @@ impl Resolver {
                             i += 1;
                         }
                         None => {
-                            let mp = self.modules[mm].path.join("::");
-                            self.error(format!("there is no item or module `{}` in module `{}` (path `{}`)", segs[i], mp, path_text(segs)));
+                            let mp = module_text(&self.modules[mm].path);
+                            self.error(format!("there is no item or module `{}` in {} (path `{}`)", segs[i], mp, path_text(segs)));
                             return None;
                         }
                     }
@@ -981,16 +1075,13 @@ impl Resolver {
         if !matches!(self.defs[d].kind, "struct" | "enum") {
             return;
         }
-        if self.trait_provided.get(&d).map_or(false, |s| s.contains(name)) {
-            return;
-        }
         let Some(recs) = self.impl_methods.get(&(d, name.to_string())) else { return };
         let from = self.cur_mod;
-        let (fpath, fpkg) = (self.modules[from].path.clone(), self.modules[from].package);
+        let fpath = self.modules[from].path.clone();
         let mut shown: Option<(usize, Visibility, Span)> = None;
         for rec in recs {
-            let (opath, opkg) = (&self.modules[rec.module].path, self.modules[rec.module].package);
-            if accessible(rec.vis, opath, opkg, &fpath, fpkg) {
+            let opath = &self.modules[rec.module].path;
+            if accessible(rec.vis, opath, &fpath) {
                 return;
             }
             if shown.is_none() {
@@ -1003,13 +1094,12 @@ impl Resolver {
             Some(f) if !self.single => format!(" (declared in {}:{})", f, span),
             _ => String::new(),
         };
-        let same = self.modules[om].package == fpkg;
+        let same = same_package(&opath, &fpath);
         let msg = format!(
-            "the method `{}` of `{}` is {} to {}{}, so {} cannot call it (path `{}`); {} (Document 15 §8.5)",
+            "the method `{}` of `{}` is {}{}, so {} cannot call it (path `{}`); {} (Document 15 §8.5)",
             name,
             self.defs[d].name,
-            vis.written(),
-            module_text(&opath),
+            scope_text(vis, &opath, !same),
             decl,
             module_text(&fpath),
             path,
@@ -1044,6 +1134,118 @@ impl Resolver {
             advice(tvis, true, &format!("{} {}", keyword_of(kind), name))
         );
         self.error(msg);
+    }
+
+    /// Every user-declared type named in `t` (generic parameters and built-in types are not user declarations).
+    fn type_defs(&mut self, t: &Type, out: &mut Vec<usize>) {
+        let cm = self.cur_mod;
+        match t {
+            Type::Named(name, args) => {
+                if name != "Self" && !self.is_nested(name) {
+                    if let Some(d) = self.find_def(cm, name) {
+                        out.push(d);
+                    }
+                }
+                for a in args {
+                    self.type_defs(a, out);
+                }
+            }
+            Type::Dyn(name, args, _) => {
+                if let Some(d) = self.find_def(cm, name) {
+                    out.push(d);
+                }
+                for a in args {
+                    self.type_defs(a, out);
+                }
+            }
+            Type::Assoc(b, _) => self.type_defs(b, out),
+            Type::Array(i, _) => self.type_defs(i, out),
+            Type::Tuple(v) => {
+                for x in v {
+                    self.type_defs(x, out);
+                }
+            }
+            Type::Ref { inner, .. } | Type::RawPtr { inner, .. } => self.type_defs(inner, out),
+            Type::Fn(ps, r) => {
+                for p in ps {
+                    self.type_defs(p, out);
+                }
+                self.type_defs(r, out);
+            }
+            Type::Option(i) => self.type_defs(i, out),
+            Type::Result(a, b) => {
+                self.type_defs(a, out);
+                self.type_defs(b, out);
+            }
+            _ => {}
+        }
+    }
+
+    /// "package `x`" (or the root package's name) of the definition `d`.
+    fn package_text(&self, d: usize) -> String {
+        format!("package `{}`", self.pkgs[self.modules[self.defs[d].module].package].name)
+    }
+
+    /// The orphan rule (Document 15 §8.13): `impl Trait for Type` needs the trait or the type (or a type argument
+    /// of it) in the current package; an inherent `impl Type` needs the type in the current package. Only user
+    /// declarations count; the compiler's built-in traits and types belong to no package.
+    fn check_orphan(&mut self, im: &ImplDecl) {
+        let cm = self.cur_mod;
+        let here = self.modules[cm].package;
+        let pkg_of_def = |s: &Self, d: usize| s.modules[s.defs[d].module].package;
+        let target_d = self.find_def(cm, &im.target.name);
+        match &im.trait_ref {
+            None => {
+                if let Some(d) = target_d {
+                    if pkg_of_def(self, d) != here {
+                        let msg = format!(
+                            "inherent `impl {}` is in package `{}` but the {} `{}` is declared in {}; an inherent impl is allowed only in the package that declares the type (orphan rule, Document 15 §8.13); define a trait in this package and implement it for the type, or wrap the type in a struct of your own",
+                            demangle(&im.target.name), self.pkgs[here].name, self.defs[d].kind, self.defs[d].name, self.package_text(d)
+                        );
+                        self.error(msg);
+                    }
+                }
+            }
+            Some(tr) => {
+                let trait_d = self.find_def(cm, &tr.name);
+                let mut involved: Vec<usize> = Vec::new();
+                if let Some(d) = trait_d {
+                    involved.push(d);
+                }
+                let target_ty = Type::Named(im.target.name.clone(), im.target.args.clone());
+                self.type_defs(&target_ty, &mut involved);
+                for a in &tr.args {
+                    self.type_defs(a, &mut involved);
+                }
+                if involved.is_empty() {
+                    return;
+                }
+                let local = involved.iter().any(|&d| pkg_of_def(self, d) == here);
+                let foreign = involved.iter().any(|&d| pkg_of_def(self, d) != here);
+                if local || !foreign {
+                    return;
+                }
+                let tr_text = match trait_d {
+                    Some(d) => format!("the trait `{}` of {}", self.defs[d].name, self.package_text(d)),
+                    None => format!("the trait `{}` (built in)", demangle(&tr.name)),
+                };
+                let ty_text = match target_d {
+                    Some(d) => format!("the {} `{}` of {}", self.defs[d].kind, self.defs[d].name, self.package_text(d)),
+                    None => {
+                        let other = involved.iter().find(|&&d| Some(d) != trait_d).copied();
+                        match other {
+                            Some(d) => format!("the type `{}` (which mentions `{}` of {})", demangle(&im.target.name), self.defs[d].name, self.package_text(d)),
+                            None => format!("the type `{}`", demangle(&im.target.name)),
+                        }
+                    }
+                };
+                let msg = format!(
+                    "the `impl {} for {}` in package `{}` is not allowed: {} and {} are both foreign; one of them must be declared in the package that writes the `impl` (orphan rule, Document 15 §8.13); wrap the type in a struct of this package or define the trait here",
+                    demangle(&tr.name), demangle(&im.target.name), self.pkgs[here].name, tr_text, ty_text
+                );
+                self.error(msg);
+            }
+        }
     }
 
     /// The definition `name` (as written in module `m`) stands for, without reporting anything.
@@ -1127,16 +1329,16 @@ impl Resolver {
     fn check_fields(&mut self, d: usize, upto: Option<usize>, what: &str) {
         let df = &self.defs[d];
         let owner = df.module;
-        let (opath, opkg) = (self.modules[owner].path.clone(), self.modules[owner].package);
+        let opath = self.modules[owner].path.clone();
         let from = self.cur_mod;
-        let (fpath, fpkg) = (self.modules[from].path.clone(), self.modules[from].package);
+        let fpath = self.modules[from].path.clone();
         let tuple = df.tuple;
         let bad: Vec<String> = df
             .fields
             .iter()
             .enumerate()
             .filter(|(i, _)| upto.map_or(true, |n| *i < n))
-            .filter(|(_, (_, v))| !accessible(*v, &opath, opkg, &fpath, fpkg))
+            .filter(|(_, (_, v))| !accessible(*v, &opath, &fpath))
             .map(|(_, (n, _))| if tuple { format!("`.{}`", n) } else { format!("`{}`", n) })
             .collect();
         if bad.is_empty() {
@@ -1394,6 +1596,7 @@ impl Resolver {
                 let impl_rank = if im.trait_ref.is_some() { target_rank.min(rank_of(self, trait_d)) } else { target_rank };
                 let target_shown = demangle(&im.target.name);
                 self.generics.push(Self::generic_names(&im.generics));
+                self.check_orphan(im);
                 self.sig = Self::sig_ctx(impl_rank, format!("the `impl` block for `{}`", target_shown));
                 self.walk_generics(&mut im.generics);
                 if let Some(t) = &mut im.trait_ref {
@@ -1880,27 +2083,41 @@ fn collect_nested(b: &Block, out: &mut HashSet<String>) {
 
 // ------------------------------------------------------------------------------------------------ entry points
 
-/// Resolves a package (or a single file: one root module). Returns every error found, in a deterministic order.
-pub fn resolve(mut sources: Vec<ModuleSource>, opts: Options) -> Result<Resolved, Vec<String>> {
-    let mut r = Resolver::new(opts.single_file, opts.dependencies);
-    sources.sort_by(|a, b| a.path.cmp(&b.path));
-    // the root module is always module 0
-    let root_file = sources.iter().find(|s| s.path.is_empty()).and_then(|s| s.file.clone());
-    r.new_module(Vec::new(), root_file, None, false, Visibility::Pub);
-    // all file modules first, so that a root item can be checked against a module of the same name
+/// Resolves one package without dependencies, or a single file (one root module).
+pub fn resolve(sources: Vec<ModuleSource>, single_file: bool) -> Result<Resolved, Vec<String>> {
+    resolve_packages(vec![PackageUnit { name: String::new(), ident: String::new(), display: String::new(), sources, deps: BTreeMap::new() }], single_file)
+}
+
+/// Resolves the package being built (`units[0]`) together with its dependency packages (every other unit),
+/// as one module tree and one flat program. Returns every error found, in a deterministic order.
+pub fn resolve_packages(units: Vec<PackageUnit>, single_file: bool) -> Result<Resolved, Vec<String>> {
+    let mut r = Resolver::new(single_file);
     let mut pending: Vec<(usize, Vec<Item>)> = Vec::new();
-    for s in sources {
-        let id = if s.path.is_empty() { 0 } else { r.ensure_module(&s.path) };
-        if !s.path.is_empty() {
-            r.modules[id].file = s.file.clone();
-            // reserved names (a file or directory module is normally caught by package loading already)
-            let last = s.path[s.path.len() - 1].clone();
-            if known::is_compiler_known(&last) || last == "std" {
-                r.cur_span = Span { line: 1, col: 1 };
-                r.error_at(id, Span { line: 1, col: 1 }, format!("reserved name: a module cannot be named `{}` (Document 15 §8.4)", last));
+    for (k, u) in units.into_iter().enumerate() {
+        // the package being built keeps its paths; a dependency lives below the segment `@<ident>`
+        let prefix: Vec<String> = if k == 0 { Vec::new() } else { vec![format!("@{}", u.ident)] };
+        let mut sources = u.sources;
+        sources.sort_by(|a, b| a.path.cmp(&b.path));
+        // the root module is the first module of every package
+        let root_file = sources.iter().find(|s| s.path.is_empty()).and_then(|s| s.file.clone());
+        let root = r.new_module(prefix.clone(), root_file, None, false, Visibility::Pub, k);
+        r.pkgs.push(PkgRec { name: u.name, root_module: root, deps: u.deps });
+        // all file modules first, so that a root item can be checked against a module of the same name
+        for s in sources {
+            let mut full = prefix.clone();
+            full.extend(s.path.iter().cloned());
+            let id = if s.path.is_empty() { root } else { r.ensure_module(&full) };
+            if !s.path.is_empty() {
+                r.modules[id].file = s.file.clone();
+                // reserved names (a file or directory module is normally caught by package loading already)
+                let last = s.path[s.path.len() - 1].clone();
+                if known::is_compiler_known(&last) || last == "std" {
+                    r.cur_span = Span { line: 1, col: 1 };
+                    r.error_at(id, Span { line: 1, col: 1 }, format!("reserved name: a module cannot be named `{}` (Document 15 §8.4)", last));
+                }
             }
+            pending.push((id, s.items));
         }
-        pending.push((id, s.items));
     }
     for (id, items) in pending {
         let kept = r.collect(id, items);
@@ -1989,9 +2206,6 @@ pub fn resolve(mut sources: Vec<ModuleSource>, opts: Options) -> Result<Resolved
 }
 
 /// Convenience for a loose file: one root module.
-pub fn resolve_single(program: Program, file: &str, dependencies: Vec<String>) -> Result<Resolved, Vec<String>> {
-    resolve(
-        vec![ModuleSource { path: Vec::new(), file: Some(file.to_string()), items: program.items }],
-        Options { single_file: true, dependencies },
-    )
+pub fn resolve_single(program: Program, file: &str) -> Result<Resolved, Vec<String>> {
+    resolve(vec![ModuleSource { path: Vec::new(), file: Some(file.to_string()), items: program.items }], true)
 }
