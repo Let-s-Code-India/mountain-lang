@@ -1,1 +1,9 @@
+pub struct Order { pub name: String, pub price: i32, pub qty: i32 }
 
+impl Order {
+    pub fn new(name: String, price: i32, qty: i32) -> Order { Order { name: name, price: price, qty: qty } }
+}
+
+impl Drop for Order {
+    fn drop(borrow mut self) { print("drop order "); println(self.name); }
+}
