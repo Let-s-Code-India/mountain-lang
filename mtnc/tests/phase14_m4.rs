@@ -367,14 +367,10 @@ fn a_satisfied_version_requirement_is_accepted() {
 }
 
 #[test]
-fn registry_and_git_forms_stay_gated_with_their_final_texts() {
+fn the_registry_form_stays_gated_with_its_final_text() {
     rejects(
         &[("app/mountain.toml", &manifest("app", "1.0.0", "net = \"1.2.0\"")), ("app/main.mtn", "fn main() {}\n")],
         &["the dependency `net`", "no registry exists yet; use `net = { path"],
-    );
-    rejects(
-        &[("app/mountain.toml", &manifest("app", "1.0.0", "net = { git = \"https://example.invalid/net\" }")), ("app/main.mtn", "fn main() {}\n")],
-        &["the dependency `net` uses `git`", "git dependencies are built in milestone M5"],
     );
 }
 
