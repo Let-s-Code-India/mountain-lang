@@ -19,3 +19,23 @@ pub fn fresh(dir: PathBuf) -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
+
+/// A scratch directory that is removed when the guard is dropped after a passing test; after a failing test it
+/// is kept (its path is in the panic output of the test) for debugging.
+pub struct TempDir {
+    pub path: PathBuf,
+}
+
+impl TempDir {
+    pub fn new(tag: &str) -> TempDir {
+        TempDir { path: unique_dir(tag) }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
