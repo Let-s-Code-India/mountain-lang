@@ -116,7 +116,7 @@ pub fn load_single(src: &str) -> Result<Unit, Vec<String>> {
 /// `locked` is `--locked`: `mountain.lock` must be current (it is written when missing or stale otherwise).
 pub fn load_project_unit(root: &std::path::Path, locked: bool) -> Result<(Unit, crate::project::ProjectPackage), Vec<String>> {
     use crate::package::PackageKind;
-    let project = crate::project::load_project(root)?;
+    let project = crate::project::load_project(root, locked)?;
     crate::project::sync_lock(&project, root, locked)?;
     let mut errors = Vec::new();
     let mut wants_async = false;

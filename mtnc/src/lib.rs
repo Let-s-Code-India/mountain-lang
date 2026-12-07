@@ -20,6 +20,7 @@ pub mod generator;
 pub mod known;
 pub mod lexer;
 pub mod mono;
+pub mod git;
 pub mod package;
 pub mod project;
 pub mod parser;

@@ -5,14 +5,15 @@
 //! follow sorted by name, so everything downstream is deterministic. Every problem is reported with the
 //! manifest (file and line) it comes from.
 //!
-//! `git` dependencies are built in milestone M5 and the registry form does not exist yet; both give an error
-//! that says so.
+//! `git` dependencies are fetched by `crate::git`; the registry form does not exist yet and gives an error that
+//! says so.
 //!
 //! Lockfile (§8.9, `lock-version = 1`): one `[[package]]` table per package of the graph (the package being built
 //! included), sorted by name, with `name`, `version` and `source` (`root`, or `path+<path relative to the root
 //! package>`). The text is a pure function of the graph, so it is byte-identical across runs and machines.
 
-use crate::package::{self, DepSource, Package, PackageKind};
+use crate::git;
+use crate::package::{self, DepSource, GitRef, Package, PackageKind};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -20,8 +21,11 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Clone)]
 pub struct ProjectPackage {
     pub pkg: Package,
-    /// where the package is, relative to the root package, with `/` (`.` for the root package, `../lib`)
+    /// where the package is, relative to the root package, with `/` (`.` for the root package, `../lib`); for a
+    /// git package the text `git <url> @ <first 8 hex of the commit>`. Used in messages; never a cache path.
     pub rel: String,
+    /// the `source` of the package's `[[package]]` entry in `mountain.lock`
+    pub source: String,
     /// `[dependencies]`: the identifier an `import` uses -> index in `Project::packages`
     pub deps: BTreeMap<String, usize>,
     canon: PathBuf,
@@ -88,19 +92,182 @@ fn relative_to(base: &Path, target: &Path) -> String {
 struct Loader {
     /// discovery order; index 0 is the root
     pkgs: Vec<ProjectPackage>,
-    /// path (as opened) of each package, for error messages that name its manifest
+    /// path (as opened) of each package; for a git package the cache checkout (never shown to the user)
     shown: Vec<PathBuf>,
+    /// the checkout directory a package lives in (git packages and the path dependencies inside them): such
+    /// packages may not reach outside of it
+    jail: Vec<Option<PathBuf>>,
+    /// for the same packages: (label, lock source) of the git repository they live in
+    jbase: Vec<Option<(String, String)>>,
     root_abs: PathBuf,
     errors: Vec<String>,
     /// package indices currently being visited (for the cycle message)
     stack: Vec<usize>,
     /// package name -> (index, first edge that reached it)
     by_name: BTreeMap<String, (usize, String)>,
+    /// entries of the lock file read before resolving (pins git dependencies)
+    lock: Vec<LockEntry>,
+    locked: bool,
+    /// (url, selector) -> checkout, so a diamond resolves a git dependency once
+    memo: BTreeMap<(String, String), git::Checkout>,
+}
+
+/// Where a dependency was found.
+struct Located {
+    dir: PathBuf,
+    canon: PathBuf,
+    /// `../lib` or `git <url> @ 1234abcd`
+    label: String,
+    source: String,
+    jail: Option<PathBuf>,
+    base: Option<(String, String)>,
+    /// how the edge is written in the manifest (for "two places" errors)
+    edge_text: String,
+    req: Option<crate::semver::VersionReq>,
+}
+
+fn selector_text(r: &GitRef) -> String {
+    match r {
+        GitRef::Default => String::new(),
+        GitRef::Rev(x) => format!("?rev={}", x),
+        GitRef::Tag(x) => format!("?tag={}", x),
+        GitRef::Branch(x) => format!("?branch={}", x),
+    }
+}
+
+fn selector_written(r: &GitRef) -> String {
+    match r {
+        GitRef::Default => String::new(),
+        GitRef::Rev(x) => format!(", rev = \"{}\"", x),
+        GitRef::Tag(x) => format!(", tag = \"{}\"", x),
+        GitRef::Branch(x) => format!(", branch = \"{}\"", x),
+    }
+}
+
+/// `git+<url>?<selector>` (without the `#commit`): what the manifest says, as it is kept in the lock.
+fn git_source_key(url: &str, r: &GitRef) -> String {
+    format!("git+{}{}", url, selector_text(r))
+}
+
+/// The commit a lock entry records for `name` if its source was written for exactly this URL and selector.
+fn pinned_commit(lock: &[LockEntry], name: &str, key: &str) -> Option<String> {
+    let e = lock.iter().find(|e| e.name == name)?;
+    let (head, rest) = e.source.rsplit_once('#')?;
+    if head != key {
+        return None;
+    }
+    let commit = rest.split('|').next().unwrap_or("");
+    if commit.len() == 40 && commit.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)) {
+        Some(commit.to_string())
+    } else {
+        None
+    }
 }
 
 impl Loader {
+    /// How a manifest is named in messages.
     fn manifest_of(&self, i: usize) -> String {
-        format!("{}/mountain.toml", self.shown[i].display())
+        if i == 0 || !self.pkgs[i].rel.starts_with("git ") {
+            format!("{}/mountain.toml", self.shown[i].display())
+        } else {
+            format!("package `{}` ({}) mountain.toml", self.pkgs[i].pkg.manifest.name, self.pkgs[i].rel)
+        }
+    }
+
+    /// Finds the directory of a dependency: a path (relative to the manifest, kept inside a git checkout if the
+    /// manifest is in one) or a git repository (fetched into the cache). Pushes the error and returns None on failure.
+    fn locate(&mut self, i: usize, d: &package::Dependency, at: &str, owner_name: &str) -> Option<Located> {
+        match &d.source {
+            DepSource::Registry { .. } => {
+                self.errors.push(format!("{}: the dependency `{}` is written as a plain version requirement, but no registry exists yet; use `{} = {{ path = \"../dir\" }}` or `git` (Document 15 §8.7)", at, d.name, d.name));
+                None
+            }
+            DepSource::Path { path, req } => {
+                let dir = normalize(&self.shown[i].join(path));
+                let abs = absolute(&dir);
+                if let Some(jail) = self.jail[i].clone() {
+                    // refuse an escaping path before looking at the disk: it need not exist to be wrong
+                    if !dir.starts_with(normalize(&jail)) {
+                        self.errors.push(format!("{}: the dependency `{}` points to `{}`, which is outside the git repository of package `{}`; a path dependency of a git package must stay inside its repository", at, d.name, path, owner_name));
+                        return None;
+                    }
+                }
+                if !dir.is_dir() {
+                    self.errors.push(format!("{}: the dependency `{}` points to `{}`, which is not an existing directory", at, d.name, path));
+                    return None;
+                }
+                if !dir.join("mountain.toml").is_file() {
+                    self.errors.push(format!("{}: the dependency `{}` points to `{}`, which has no mountain.toml (a dependency is a package: a directory with a mountain.toml and a lib.mtn)", at, d.name, path));
+                    return None;
+                }
+                let canon = std::fs::canonicalize(&dir).unwrap_or_else(|_| abs.clone());
+                let edge_text = format!("`{}` requires `{}` = {{ path = \"{}\" }} ({})", owner_name, d.name, path, at);
+                if let Some(jail) = self.jail[i].clone() {
+                    // a path dependency of a git package stays inside the checkout
+                    let jail_canon = std::fs::canonicalize(&jail).unwrap_or(jail.clone());
+                    if !canon.starts_with(&jail_canon) {
+                        self.errors.push(format!("{}: the dependency `{}` points to `{}`, which is outside the git repository of package `{}`; a path dependency of a git package must stay inside its repository", at, d.name, path, owner_name));
+                        return None;
+                    }
+                    let sub = relative_to(&jail_canon, &canon);
+                    let (base_label, base_source) = self.jbase[i].clone().unwrap_or_default();
+                    let label = if sub == "." { base_label.clone() } else { format!("{}/{}", base_label, sub) };
+                    let source = if sub == "." { base_source.clone() } else { format!("{}|path+{}", base_source, sub) };
+                    return Some(Located { dir, canon, label, source, jail: Some(jail), base: Some((base_label, base_source)), edge_text, req: req.clone() });
+                }
+                let rel = relative_to(&self.root_abs, &abs);
+                Some(Located { dir, canon, label: rel.clone(), source: format!("path+{}", rel), jail: None, base: None, edge_text, req: req.clone() })
+            }
+            DepSource::Git { url, reference, req } => {
+                let key = git_source_key(url, reference);
+                let edge_text = format!("`{}` requires `{}` = {{ git = \"{}\"{} }} ({})", owner_name, d.name, url, selector_written(reference), at);
+                let memo_key = (url.clone(), selector_text(reference));
+                let co = if let Some(c) = self.memo.get(&memo_key) {
+                    c.clone()
+                } else {
+                    let pinned = pinned_commit(&self.lock, &d.name, &key);
+                    if pinned.is_none() && self.locked {
+                        let why = match self.lock.iter().find(|e| e.name == d.name) {
+                            Some(e) => format!("`{}` is recorded with source `{}` but the manifest now says `{}`", d.name, e.source.split('#').next().unwrap_or(""), key),
+                            None => format!("`{}` ({}) is not recorded", d.name, key),
+                        };
+                        self.errors.push(format!("{}: mountain.lock cannot pin the git dependency `{}` and --locked forbids resolving it: {}; run `mtnc build` or `mtnc check` once without --locked and commit the new mountain.lock (Document 15 §8.9)", at, d.name, why));
+                        return None;
+                    }
+                    match git::resolve(url, reference, pinned.as_deref()) {
+                        Ok(c) => {
+                            self.memo.insert(memo_key, c.clone());
+                            c
+                        }
+                        Err(e) => {
+                            self.errors.push(format!("{}: the git dependency `{}` ({}) cannot be fetched: {}", at, d.name, url, e));
+                            return None;
+                        }
+                    }
+                };
+                if !co.dir.join("mountain.toml").is_file() {
+                    self.errors.push(format!("{}: the git dependency `{}` ({} @ {}) has no mountain.toml at the root of the repository (a dependency is a package: a repository with a mountain.toml and a lib.mtn at its root)", at, d.name, url, &co.commit[..8]));
+                    return None;
+                }
+                let label = format!("git {} @ {}", url, &co.commit[..8]);
+                let source = format!("{}#{}", key, co.commit);
+                let canon = std::fs::canonicalize(&co.dir).unwrap_or_else(|_| co.dir.clone());
+                let base = Some((label.clone(), source.clone()));
+                Some(Located { dir: co.dir.clone(), canon, label, source, jail: Some(co.dir), base, edge_text, req: req.clone() })
+            }
+        }
+    }
+
+    /// Error text mentioning a checkout path: the cache location is never shown.
+    fn hide_cache(&self, text: &str, loc: &Located, name: &str) -> String {
+        if !loc.source.starts_with("git+") {
+            return text.to_string(); // a path dependency lives in the user's tree: its paths are fine to show
+        }
+        let mut t = text.replace(&loc.dir.display().to_string(), &format!("package `{}` ({})", name, loc.label));
+        if let Some(j) = &loc.jail {
+            t = t.replace(&j.display().to_string(), &format!("package `{}` ({})", name, loc.label));
+        }
+        t
     }
 
     fn visit(&mut self, i: usize) {
@@ -119,37 +286,16 @@ impl Loader {
                 self.errors.push(format!("{}: the dependency `{}` clashes with the module `{}` of package `{}`: a package identifier and a top-level module share one namespace; rename the module (a file or directory `{}`) or the package (Document 15 §8.6)", at, d.name, d.ident, owner_name, d.ident));
                 continue;
             }
-            let (path, req) = match &d.source {
-                DepSource::Registry { .. } => {
-                    self.errors.push(format!("{}: the dependency `{}` is written as a plain version requirement, but no registry exists yet; use `{} = {{ path = \"../dir\" }}` or `git` (Document 15 §8.7)", at, d.name, d.name));
-                    continue;
-                }
-                DepSource::Git { .. } => {
-                    self.errors.push(format!("{}: the dependency `{}` uses `git`, which is not yet supported by codegen — Phase 14 (git dependencies are built in milestone M5); use `path` for now", at, d.name));
-                    continue;
-                }
-                DepSource::Path { path, req } => (path.clone(), req.clone()),
-            };
-            let dir = normalize(&self.shown[i].join(&path));
-            let abs = absolute(&dir);
-            if !dir.is_dir() {
-                self.errors.push(format!("{}: the dependency `{}` points to `{}`, which is not an existing directory", at, d.name, path));
-                continue;
-            }
-            if !dir.join("mountain.toml").is_file() {
-                self.errors.push(format!("{}: the dependency `{}` points to `{}`, which has no mountain.toml (a dependency is a package: a directory with a mountain.toml and a lib.mtn)", at, d.name, path));
-                continue;
-            }
-            let canon = std::fs::canonicalize(&dir).unwrap_or_else(|_| abs.clone());
-            let edge = format!("`{}` requires `{}` = {{ path = \"{}\" }} ({})", owner_name, d.name, path, at);
+            let Some(loc) = self.locate(i, &d, &at, &owner_name) else { continue };
+            let where_text = loc.label.clone();
             // the package it points to is already known (diamond, cycle, itself)
-            if let Some(j) = self.pkgs.iter().position(|p| p.canon == canon) {
+            if let Some(j) = self.pkgs.iter().position(|p| p.canon == loc.canon) {
                 if j == i {
                     self.errors.push(format!("{}: the package `{}` lists itself as the dependency `{}`; a package cannot depend on itself", at, owner_name, d.name));
                     continue;
                 }
                 if self.pkgs[j].pkg.manifest.name != d.name {
-                    self.errors.push(format!("{}: the dependency is named `{}` but the package in `{}` is named `{}`; the name in `[dependencies]` must be the package's own name (Document 15 §8.6)", at, d.name, path, self.pkgs[j].pkg.manifest.name));
+                    self.errors.push(format!("{}: the dependency is named `{}` but the package in `{}` is named `{}`; the name in `[dependencies]` must be the package's own name (Document 15 §8.6)", at, d.name, where_text, self.pkgs[j].pkg.manifest.name));
                     continue;
                 }
                 if self.stack.contains(&j) {
@@ -159,19 +305,21 @@ impl Loader {
                     self.errors.push(format!("{}: dependency cycle: {} (a package cannot depend on itself, directly or through others; Document 15 §8.9)", at, names.join(" -> ")));
                     continue;
                 }
-                self.check_version(&d.name, &req, j, &at);
+                self.check_version(&d.name, &loc.req, j, &at);
                 self.pkgs[i].deps.insert(d.ident.clone(), j);
                 continue;
             }
-            let loaded = match package::load_package(&dir) {
+            let loaded = match package::load_package(&loc.dir) {
                 Ok(p) => p,
                 Err(es) => {
-                    self.errors.extend(es.into_iter().map(|e| if e.starts_with("error:") { e } else { format!("error: {}", e) }));
+                    let name = d.name.clone();
+                    let msgs: Vec<String> = es.into_iter().map(|e| self.hide_cache(&e, &loc, &name)).collect();
+                    self.errors.extend(msgs.into_iter().map(|e| if e.starts_with("error:") { e } else { format!("error: {}", e) }));
                     continue;
                 }
             };
             if loaded.manifest.name != d.name {
-                self.errors.push(format!("{}: the dependency is named `{}` but the package in `{}` is named `{}`; the name in `[dependencies]` must be the package's own name (Document 15 §8.6)", at, d.name, path, loaded.manifest.name));
+                self.errors.push(format!("{}: the dependency is named `{}` but the package in `{}` is named `{}`; the name in `[dependencies]` must be the package's own name (Document 15 §8.6)", at, d.name, where_text, loaded.manifest.name));
                 continue;
             }
             if loaded.kind == PackageKind::Binary {
@@ -179,8 +327,8 @@ impl Loader {
                 continue;
             }
             if let Some((k, first)) = self.by_name.get(&d.name).cloned() {
-                if self.pkgs[k].canon != canon {
-                    self.errors.push(format!("the package `{}` is required from two different places (one version of one package per build; Document 15 §8.9): {} and {}", d.name, first, edge));
+                if self.pkgs[k].canon != loc.canon {
+                    self.errors.push(format!("the package `{}` is required from two different places (one version of one package per build; Document 15 §8.9): {} and {}", d.name, first, loc.edge_text));
                     continue;
                 }
             }
@@ -189,11 +337,12 @@ impl Loader {
                 continue;
             }
             let j = self.pkgs.len();
-            let rel = relative_to(&self.root_abs, &abs);
-            self.pkgs.push(ProjectPackage { pkg: loaded, rel, deps: BTreeMap::new(), canon });
-            self.shown.push(dir);
-            self.by_name.insert(d.name.clone(), (j, edge));
-            self.check_version(&d.name, &req, j, &at);
+            self.pkgs.push(ProjectPackage { pkg: loaded, rel: loc.label.clone(), source: loc.source.clone(), deps: BTreeMap::new(), canon: loc.canon.clone() });
+            self.shown.push(loc.dir.clone());
+            self.jail.push(loc.jail.clone());
+            self.jbase.push(loc.base.clone());
+            self.by_name.insert(d.name.clone(), (j, loc.edge_text.clone()));
+            self.check_version(&d.name, &loc.req, j, &at);
             self.pkgs[i].deps.insert(d.ident.clone(), j);
             self.visit(j);
         }
@@ -210,15 +359,20 @@ impl Loader {
     }
 }
 
-/// Loads the package in `root` and its dependency graph. All problems found are returned together.
-pub fn load_project(root: &Path) -> Result<Project, Vec<String>> {
+/// Loads the package in `root` and its dependency graph. All problems found are returned together. `locked` is
+/// `--locked`: a git dependency that `mountain.lock` does not pin is then an error instead of being resolved.
+pub fn load_project(root: &Path, locked: bool) -> Result<Project, Vec<String>> {
     let pkg = package::load_package(root)?;
     let root_abs = absolute(root);
     let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root_abs.clone());
-    let mut l = Loader { pkgs: Vec::new(), shown: Vec::new(), root_abs, errors: Vec::new(), stack: Vec::new(), by_name: BTreeMap::new() };
+    // the lock as it is now (an unreadable one is reported later by `sync_lock`; here it pins nothing)
+    let lock = std::fs::read_to_string(root.join("mountain.lock")).ok().and_then(|t| parse_lock(&t).ok()).unwrap_or_default();
+    let mut l = Loader { pkgs: Vec::new(), shown: Vec::new(), jail: Vec::new(), jbase: Vec::new(), root_abs, errors: Vec::new(), stack: Vec::new(), by_name: BTreeMap::new(), lock, locked, memo: BTreeMap::new() };
     l.by_name.insert(pkg.manifest.name.clone(), (0, "the package being built".to_string()));
-    l.pkgs.push(ProjectPackage { pkg, rel: ".".to_string(), deps: BTreeMap::new(), canon });
+    l.pkgs.push(ProjectPackage { pkg, rel: ".".to_string(), source: "root".to_string(), deps: BTreeMap::new(), canon });
     l.shown.push(root.to_path_buf());
+    l.jail.push(None);
+    l.jbase.push(None);
     l.visit(0);
     if !l.errors.is_empty() {
         let mut e = l.errors;
@@ -266,7 +420,7 @@ impl Project {
             .map(|(i, p)| LockEntry {
                 name: p.pkg.manifest.name.clone(),
                 version: p.pkg.manifest.version.to_string(),
-                source: if i == 0 { "root".to_string() } else { format!("path+{}", p.rel) },
+                source: if i == 0 { "root".to_string() } else { p.source.clone() },
             })
             .collect();
         v.sort();

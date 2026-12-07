@@ -111,8 +111,9 @@ fn valid_package_name(n: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn is_hex40(s: &str) -> bool {
-    s.len() == 40 && s.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+/// A commit id: 40 lowercase hex digits, or an abbreviation of at least 7 (resolved to the full id when fetched).
+fn is_commit_id(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
 }
 
 fn git_word_ok(s: &str) -> bool {
@@ -393,10 +394,10 @@ fn dep_table(v: &mut V, dep: &Entry, entries: &[Entry]) -> Option<DepSource> {
         if let Some(s) = string(v, x) {
             match x.key.as_str() {
                 "rev" => {
-                    if is_hex40(&s) {
+                    if is_commit_id(&s) {
                         reference = GitRef::Rev(s);
                     } else {
-                        v.at(x.value.line, x.value.col, format!("`rev` of `{}` must be a full 40-character lowercase hexadecimal commit id", dep.key));
+                        v.at(x.value.line, x.value.col, format!("`rev` of `{}` must be a commit id: 40 lowercase hexadecimal digits, or an abbreviation of at least 7", dep.key));
                         good = false;
                     }
                 }
