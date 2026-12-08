@@ -83,6 +83,9 @@ pub struct Unit {
     pub program: Program,
     pub wants_async: bool,
     pub info: crate::resolve::ResolveInfo,
+    /// every package of the graph with the number of `.mtn` files read from it, keyed by its canonical directory
+    /// (so a caller that checks several units can count a shared package once)
+    pub package_files: Vec<(std::path::PathBuf, usize)>,
 }
 
 fn lex_and_parse(src: &str, file: Option<&str>) -> Result<(Program, bool), Vec<String>> {
@@ -108,7 +111,7 @@ fn lex_and_parse(src: &str, file: Option<&str>) -> Result<(Program, bool), Vec<S
 pub fn load_single(src: &str) -> Result<Unit, Vec<String>> {
     let (program, wants_async) = lex_and_parse(src, None)?;
     let r = crate::resolve::resolve_single(program, "")?;
-    Ok(Unit { program: r.program, wants_async, info: r.info })
+    Ok(Unit { program: r.program, wants_async, info: r.info, package_files: Vec::new() })
 }
 
 /// The package in `root` and all its dependencies (Document 15 §8.6, §8.11): every module of every package is
@@ -181,7 +184,12 @@ pub fn load_project_unit(root: &std::path::Path, locked: bool) -> Result<(Unit, 
             return Err(vec![format!("error: the binary package `{}` has no `fn main` in {} (a binary package starts at `fn main` of its root module; Document 15 §8.2)", root_pkg.pkg.manifest.name, root_pkg.pkg.root_file)]);
         }
     }
-    Ok((Unit { program: r.program, wants_async, info: r.info }, root_pkg.clone()))
+    let package_files: Vec<(std::path::PathBuf, usize)> = project
+        .packages
+        .iter()
+        .map(|p| (std::fs::canonicalize(&p.pkg.root).unwrap_or_else(|_| p.pkg.root.clone()), 1 + p.pkg.modules.iter().filter(|m| m.file.is_some()).count()))
+        .collect();
+    Ok((Unit { program: r.program, wants_async, info: r.info, package_files }, root_pkg.clone()))
 }
 
 pub fn check_source(src: &str) -> Result<Checked, Vec<String>> {

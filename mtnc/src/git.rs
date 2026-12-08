@@ -154,7 +154,21 @@ fn find_commit(url: &str, reference: &GitRef) -> Result<Option<String>, String> 
     }
 }
 
+/// A build that was interrupted (Ctrl-C, a killed process) leaves its work directory in `tmp/`. Directories that
+/// have not been touched for an hour cannot belong to a running build and are removed; younger ones are left alone
+/// (another process may be using them).
+fn sweep_stale(cache: &Path) {
+    let Ok(rd) = std::fs::read_dir(cache.join("tmp")) else { return };
+    for e in rd.flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|d| d.as_secs() > 3600).unwrap_or(false);
+        if old {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 fn unique_tmp(cache: &Path) -> Result<PathBuf, String> {
+    sweep_stale(cache);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let d = cache.join("tmp").join(format!("{}-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::SeqCst), nanos));
     std::fs::create_dir_all(&d).map_err(|e| format!("cannot create {}: {}", d.display(), e))?;

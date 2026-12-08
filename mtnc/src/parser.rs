@@ -358,6 +358,8 @@ impl Parser {
             ItemKind::Server(self.parse_server_decl()?)
         } else if self.check_kw(Keyword::Actor) {
             ItemKind::Actor(self.parse_actor_decl()?)
+        } else if self.check_kw(Keyword::Export) {
+            return self.error("`export` (a WebAssembly export) is not yet supported — Phase 15 (Document 25 §2.5)".to_string());
         } else {
             return self.error(format!("expected item, found {:?}", self.peek_kind()));
         };

@@ -179,7 +179,7 @@ impl Loader {
     fn locate(&mut self, i: usize, d: &package::Dependency, at: &str, owner_name: &str) -> Option<Located> {
         match &d.source {
             DepSource::Registry { .. } => {
-                self.errors.push(format!("{}: the dependency `{}` is written as a plain version requirement, but no registry exists yet; use `{} = {{ path = \"../dir\" }}` or `git` (Document 15 §8.7)", at, d.name, d.name));
+                self.errors.push(format!("{}: the dependency `{}` is written as a plain version requirement, but no registry exists yet (a package registry is planned after Phase 25); use `{} = {{ path = \"../dir\" }}` or `git` (Document 15 §8.7)", at, d.name, d.name));
                 None
             }
             DepSource::Path { path, req } => {
@@ -551,6 +551,6 @@ pub fn sync_lock(project: &Project, root: &Path, locked: bool) -> Result<(), Vec
             reasons.join("; ")
         )]);
     }
-    std::fs::write(&path, wanted_text).map_err(|e| vec![format!("error: could not write {}: {}", shown, e)])?;
+    std::fs::write(&path, wanted_text).map_err(|e| vec![format!("error: could not write {}: {} (the lock file must be writable; or commit an up-to-date mountain.lock and build with --locked)", shown, e)])?;
     Ok(())
 }

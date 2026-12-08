@@ -31,6 +31,10 @@ fn main() -> ExitCode {
         "run" => cmd_build(&args[2..], true),
         // hidden debug command (Phase 14 M1): prints the package model of a directory
         "__package" => cmd_dump_package(&args[2..]),
+        "--help" | "-h" | "help" => {
+            println!("{}", HELP);
+            ExitCode::SUCCESS
+        }
         "--version" | "-V" => {
             println!("mtnc 1.0.0-dev (Phase 13 — atomics, locks, channels, select)");
             ExitCode::SUCCESS
@@ -52,12 +56,32 @@ fn main() -> ExitCode {
     }
 }
 
+const USAGE: &str = "Usage: mtnc check [path] [--locked]
+       mtnc build [path] [-o <out>] [--release] [--emit-ir] [--locked]
+       mtnc run   [path] [--release] [--locked] [-- <program arguments>]
+       mtnc --version | --help";
+
+const HELP: &str = "mtnc - the Mountain compiler
+
+Commands:
+  check [path]   front end only (parse, resolve, type check, borrow check); no executable
+  build [path]   check, then compile to a native executable (a package: target/<name>)
+  run [path]     build, run, and exit with the program's own exit code (a panic is 101)
+
+path: a package directory (has mountain.toml), a .mtn file, or any directory; default: .
+
+Options:
+  -o <out>       build: where to write the executable
+  --release      build/run: optimise
+  --emit-ir      build: print the LLVM IR instead of compiling
+  --locked       fail instead of writing mountain.lock (use the recorded versions only)
+  --version, -V  print the version
+  --help, -h     print this text
+
+Environment: MTN_HOME = cache of git dependencies (default ~/.mountain)";
+
 fn print_usage() {
-    eprintln!("Usage: mtnc check [path]");
-    eprintln!("       mtnc build [path] [-o <out>] [--release] [--emit-ir] [--locked]");
-    eprintln!("       mtnc run   [path] [--release] [--locked]");
-    eprintln!("       (path: a package directory, a .mtn file, or a directory; default: .)");
-    eprintln!("       mtnc --version");
+    eprintln!("{}", USAGE);
 }
 
 fn report(path: &Path, errors: &[String]) {
@@ -68,7 +92,7 @@ fn report(path: &Path, errors: &[String]) {
 }
 
 /// Loads and checks the package in `dir`; prints every diagnostic. `Ok(name)` if it is clean.
-fn check_package_dir(dir: &Path, locked: bool) -> Result<(String, PackageKind), ()> {
+fn check_package_dir(dir: &Path, locked: bool) -> Result<(String, PackageKind, Vec<(PathBuf, usize)>), ()> {
     let (unit, root) = match driver::load_project_unit(dir, locked) {
         Ok(u) => u,
         Err(errs) => {
@@ -84,8 +108,9 @@ fn check_package_dir(dir: &Path, locked: bool) -> Result<(String, PackageKind), 
     };
     let name = root.pkg.manifest.name.clone();
     let kind = root.pkg.kind;
+    let nfiles = unit.package_files.clone();
     match driver::check_unit(unit) {
-        Ok(_) => Ok((name, kind)),
+        Ok(_) => Ok((name, kind, nfiles)),
         Err(errs) => {
             for e in errs {
                 eprintln!("{}", e);
@@ -98,12 +123,31 @@ fn check_package_dir(dir: &Path, locked: bool) -> Result<(String, PackageKind), 
 
 /// `mtnc check`: front end only.
 fn cmd_check(args: &[String]) -> ExitCode {
-    let locked = args.iter().any(|a| a == "--locked");
-    if let Some(bad) = args.iter().find(|a| a.starts_with('-') && *a != "--locked") {
-        eprintln!("mtnc check: unknown option '{}'", bad);
-        return ExitCode::FAILURE;
+    let mut locked = false;
+    let mut input: Option<&String> = None;
+    for a in args {
+        match a.as_str() {
+            "--locked" => {
+                if locked {
+                    eprintln!("mtnc check: the option `--locked` is given twice");
+                    return ExitCode::FAILURE;
+                }
+                locked = true;
+            }
+            o if o.starts_with('-') => {
+                eprintln!("mtnc check: unknown option '{}'\n{}", o, USAGE);
+                return ExitCode::FAILURE;
+            }
+            p => {
+                if let Some(first) = input {
+                    eprintln!("mtnc check: two paths given (`{}` and `{}`); `check` takes one", first, p);
+                    return ExitCode::FAILURE;
+                }
+                input = Some(a);
+            }
+        }
     }
-    let root = match args.iter().find(|a| !a.starts_with('-')) {
+    let root = match input {
         Some(p) => PathBuf::from(p),
         None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
@@ -128,11 +172,17 @@ fn cmd_check(args: &[String]) -> ExitCode {
     let mut failed = 0usize;
     let mut files = 0usize;
     let mut packages = 0usize;
+    let mut loose = 0usize;
+    // every package of every checked unit, each once (a shared dependency, or a library that is also a unit)
+    let mut counted: std::collections::BTreeMap<PathBuf, usize> = std::collections::BTreeMap::new();
     for (path, is_package) in &units {
         if *is_package {
             packages += 1;
             match check_package_dir(path, locked) {
-                Ok((name, kind)) => {
+                Ok((name, kind, n)) => {
+                    for (d, c) in n {
+                        counted.insert(d, c);
+                    }
                     println!("mtnc check: {} `{}` checked, 0 errors", if kind == PackageKind::Binary { "package" } else { "library" }, name);
                 }
                 Err(()) => failed += 1,
@@ -140,6 +190,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
             continue;
         }
         files += 1;
+        loose += 1;
         match fs::read_to_string(path) {
             Ok(src) => {
                 if let Err(errors) = driver::check_source(&src) {
@@ -153,7 +204,8 @@ fn cmd_check(args: &[String]) -> ExitCode {
             }
         }
     }
-    let total = files + packages;
+    files += counted.values().sum::<usize>();
+    let total = loose + packages;
     if failed > 0 {
         eprintln!("mtnc check: {} of {} unit(s) have errors", failed, total);
         ExitCode::FAILURE
@@ -210,10 +262,36 @@ fn cmd_build(args: &[String], run: bool) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--release" => opts.release = true,
-            "--locked" => locked = true,
-            "--emit-ir" => emit_ir = true,
+            "--release" => {
+                if opts.release {
+                    return dup(name, "--release");
+                }
+                opts.release = true
+            }
+            "--locked" => {
+                if locked {
+                    return dup(name, "--locked");
+                }
+                locked = true
+            }
+            "--emit-ir" => {
+                if run {
+                    eprintln!("mtnc run: unknown option '--emit-ir' (use `mtnc build --emit-ir`)");
+                    return ExitCode::FAILURE;
+                }
+                if emit_ir {
+                    return dup(name, "--emit-ir");
+                }
+                emit_ir = true
+            }
             "-o" => {
+                if run {
+                    eprintln!("mtnc run: unknown option '-o' (use `mtnc build -o <out>`)");
+                    return ExitCode::FAILURE;
+                }
+                if out.is_some() {
+                    return dup(name, "-o");
+                }
                 i += 1;
                 match args.get(i) {
                     Some(p) => out = Some(PathBuf::from(p)),
@@ -225,10 +303,16 @@ fn cmd_build(args: &[String], run: bool) -> ExitCode {
             }
             "--" => break,
             other if other.starts_with('-') => {
-                eprintln!("mtnc {}: unknown option '{}'", name, other);
+                eprintln!("mtnc {}: unknown option '{}'\n{}", name, other, USAGE);
                 return ExitCode::FAILURE;
             }
-            other => input = Some(PathBuf::from(other)),
+            other => {
+                if let Some(first) = &input {
+                    eprintln!("mtnc {}: two paths given (`{}` and `{}`); `{}` takes one", name, first.display(), other, name);
+                    return ExitCode::FAILURE;
+                }
+                input = Some(PathBuf::from(other))
+            }
         }
         i += 1;
     }
@@ -269,6 +353,11 @@ fn cmd_build(args: &[String], run: bool) -> ExitCode {
     finish_build(&exe, run, args)
 }
 
+fn dup(name: &str, flag: &str) -> ExitCode {
+    eprintln!("mtnc {}: the option `{}` is given twice", name, flag);
+    ExitCode::FAILURE
+}
+
 /// After a successful build: report it, or (for `run`) execute the program and forward its exit code.
 fn finish_build(exe: &Path, run: bool, args: &[String]) -> ExitCode {
     if !run {
@@ -279,7 +368,12 @@ fn finish_build(exe: &Path, run: bool, args: &[String]) -> ExitCode {
         Some(p) => args[p + 1..].iter().collect(),
         None => Vec::new(),
     };
-    let status = Command::new(exe).args(extra).status();
+    // `spawn` returns once the program has been started (exec done), so the file can be unlinked at once: a Ctrl-C
+    // or a kill while the program runs then leaves no temporary executable behind
+    let status = Command::new(exe).args(extra).spawn().and_then(|mut child| {
+        let _ = fs::remove_file(exe);
+        child.wait()
+    });
     let _ = fs::remove_file(exe);
     match status {
         Ok(s) => match s.code() {
@@ -344,11 +438,13 @@ fn build_package(dir: &Path, name: &str, run: bool, out: Option<PathBuf>, opts: 
             }
         };
     }
+    let mut target_created = false;
     let exe = match (&out, run) {
         (Some(o), _) => o.clone(),
         (None, true) => env::temp_dir().join(format!("mtnc_run_{}", std::process::id())),
         (None, false) => {
             let t = dir.join("target");
+            target_created = !t.exists();
             if let Err(e) = fs::create_dir_all(&t) {
                 eprintln!("mtnc build: could not create {}: {}", t.display(), e);
                 return ExitCode::FAILURE;
@@ -357,6 +453,9 @@ fn build_package(dir: &Path, name: &str, run: bool, out: Option<PathBuf>, opts: 
         }
     };
     if let Err(errs) = driver::build_executable_unit(unit, &exe, opts) {
+        if target_created {
+            let _ = fs::remove_dir(dir.join("target")); // only if it is empty: a failed build leaves no directory behind
+        }
         for e in errs {
             eprintln!("{}", e);
         }
