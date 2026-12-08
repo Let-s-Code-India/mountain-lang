@@ -80,3 +80,14 @@ jobs:
             echo "::error::hello.mtn printed unexpected output"
             exit 1
           fi
+
+      - name: Smoke test — mtnc run of the package example trading_app with --locked (output must match the golden file)
+        run: |
+          actual="$(cargo run --quiet -- run examples/packages/trading_app --locked)"
+          expected="$(cat tests/golden14/trading_app.out)"
+          echo "expected: $expected"
+          echo "actual:   $actual"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::trading_app printed unexpected output"
+            exit 1
+          fi
