@@ -747,7 +747,7 @@ fn check_on_a_directory_without_manifest_walks_files_and_packages() {
     write(&root, "pkg/m.mtn", "pub fn f() -> i32 { 2 }\n");
     let o = mtnc().arg("check").arg(&root).output().unwrap();
     assert!(o.status.success(), "{}", text(&o));
-    assert!(text(&o).contains("checked 1 package(s) and 1 file(s), 0 errors"), "{}", text(&o));
+    assert!(text(&o).contains("checked 1 package(s) and 3 file(s), 0 errors"), "{}", text(&o));
     // the package is checked as a package: its module file is not checked as a loose file (it has no `main`,
     // but `use`/modules are fine); a broken module file makes the whole check fail with the file named
     write(&root, "pkg/m.mtn", "pub fn f() -> i32 { true }\n");
@@ -761,7 +761,7 @@ fn check_on_a_package_also_checks_examples_below_it() {
     let t = tree(&[("main.mtn", "fn main() {}\n"), ("examples/one.mtn", "fn main() { println(1); }\n"), ("examples/p/mountain.toml", MANIFEST), ("examples/p/main.mtn", "fn main() {}\n")]);
     let o = mtnc().arg("check").arg(&t.0).output().unwrap();
     assert!(o.status.success(), "{}", text(&o));
-    assert!(text(&o).contains("2 package(s) and 1 file(s)"), "{}", text(&o));
+    assert!(text(&o).contains("2 package(s) and 3 file(s)"), "{}", text(&o));
     write(&t.0, "examples/one.mtn", "fn main() { let x: i32 = true; }\n");
     let o = mtnc().arg("check").arg(&t.0).output().unwrap();
     assert!(!o.status.success());

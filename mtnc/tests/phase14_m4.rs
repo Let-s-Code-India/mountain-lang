@@ -370,7 +370,7 @@ fn a_satisfied_version_requirement_is_accepted() {
 fn the_registry_form_stays_gated_with_its_final_text() {
     rejects(
         &[("app/mountain.toml", &manifest("app", "1.0.0", "net = \"1.2.0\"")), ("app/main.mtn", "fn main() {}\n")],
-        &["the dependency `net`", "no registry exists yet; use `net = { path"],
+        &["the dependency `net`", "no registry exists yet (a package registry is planned after Phase 25); use `net = { path"],
     );
 }
 
@@ -1028,7 +1028,7 @@ fn check_on_a_directory_walks_a_library_and_its_dependent_without_double_reports
     let o = mtnc().arg("check").arg(w.0.join("top")).output().unwrap();
     let all = text(&o);
     assert!(o.status.success(), "{}", all);
-    assert!(all.contains("checked 2 package(s) and 1 file(s), 0 errors"), "{}", all);
+    assert!(all.contains("checked 2 package(s) and 3 file(s), 0 errors"), "{}", all);
     // a broken library below the directory is reported once for itself and once through its dependent
     write(&w.0, "top/lib/lib.mtn", "pub fn f() -> i32 { return true; }\n");
     let o = mtnc().arg("check").arg(w.0.join("top")).output().unwrap();

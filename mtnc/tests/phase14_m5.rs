@@ -609,3 +609,20 @@ fn a_registry_form_requirement_keeps_its_gate_and_the_git_gate_is_gone() {
     assert!(o.status.success(), "{}", text(&o));
     assert!(!text(&o).contains("milestone M5"));
 }
+
+#[test]
+fn work_directories_left_by_an_interrupted_build_are_swept_when_an_hour_old() {
+    let env = Env::new();
+    commit_glib(&env, 1, "1.0.0");
+    app_with(&env, &format!("glib = {{ git = \"{}\" }}", env.url("glib")));
+    let tmp = env.home().join("git").join("tmp");
+    let old = tmp.join("1-0-0");
+    let young = tmp.join("2-0-0");
+    fs::create_dir_all(old.join("clone")).unwrap();
+    fs::create_dir_all(young.join("clone")).unwrap();
+    let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    fs::File::open(&old).unwrap().set_modified(two_hours_ago).unwrap();
+    assert_eq!(out_of(&env, &[]), "1\n");
+    assert!(!old.exists(), "a work directory older than an hour must be removed");
+    assert!(young.exists(), "a young work directory may belong to a running build");
+}
