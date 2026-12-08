@@ -1,0 +1,41 @@
+// Closures, `spawn`, channels, `select` and a Mutex (from the library `kit`) across modules.
+import kit;
+use stages::source::numbers;
+use stages::work;
+use stats::drain;
+
+fn main() {
+    let jobs = kit::new_counter();
+    let factor: i64 = 3;
+    let (jtx, jrx) = channel::<i64>(8);
+    let (rtx, rrx) = channel::<i64>(8);
+    let (ttx, trx) = channel::<i64>(8);
+
+    let p = spawn move { numbers(jtx, 200) };
+    let w1 = { let r = jrx.clone(); let o = rtx.clone(); let c = kit::share(borrow jobs); spawn move { work::run(r, o, move |x| x * factor, c) } };
+    let w2 = { let r = jrx; let o = rtx; let c = kit::share(borrow jobs); spawn move { work::run(r, o, move |x| x * factor, c) } };
+    let t = thread::spawnOS(move || numbers(ttx, 10));
+
+    // `select` between the results and a second source (an OS thread's ticks)
+    let mut results: i64 = 0;
+    let mut ticks: i64 = 0;
+    loop {
+        select {
+            case r = <-rrx: match r {
+                Some(v) => { results = results + v; }
+                None => { ticks = ticks + drain(trx); break; }
+            },
+            case k = <-trx: match k {
+                Some(v) => { ticks = ticks + v; }
+                None => { results = results + drain(rrx); break; }
+            },
+        }
+    }
+    println(p.join());
+    let done = w1.join() + w2.join();
+    println(done);
+    t.join();
+    println(results);
+    println(ticks);
+    println(kit::read(borrow jobs));
+}

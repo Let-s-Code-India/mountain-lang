@@ -1,0 +1,6 @@
+[package]
+name = "chain_app"
+version = "0.1.0"
+
+[dependencies]
+chain_mid = { path = "../chain_mid" }

@@ -1,0 +1,16 @@
+// The middle package: a facade. `pub use` re-exports base items so that the application needs only this package
+// for them (it still must list `chain_base` itself to name it directly: there are no transitive imports).
+import chain_base;
+pub use chain_base::Meters;
+pub use chain_base::Scale;
+pub use chain_base::twice;
+
+pub struct Feet { pub v: i32 }
+
+impl Scale for Feet {
+    fn scaled(borrow self, k: i32) -> i32 { self.v * k * 3 }
+}
+
+pub fn measure(m: i32) -> Meters { Meters { v: m } }
+
+pub fn total(a: borrow Meters, b: borrow Feet) -> i32 { chain_base::twice(a, 1) + twice(b, 1) }

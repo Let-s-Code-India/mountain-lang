@@ -1,0 +1,7 @@
+pub struct Config { pub width: i32, pub strict: bool }
+
+pub fn normalize(x: i32) -> i32 { if x < 0 { 0 - x } else { x } }
+
+pub fn describe(c: borrow Config) -> i32 {
+    if c.strict { normalize(c.width) + 1000 } else { normalize(c.width) }
+}

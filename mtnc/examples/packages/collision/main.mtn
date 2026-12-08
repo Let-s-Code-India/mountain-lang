@@ -1,0 +1,15 @@
+// Document 15 §7: two files named `utils` in different directories; same function and type names, no clash.
+use network::utils::Config as NetConfig;
+use parsing::utils::{Config as ParseConfig, describe as describe_parse};
+use network::defaults::default_config;
+
+fn main() {
+    let n = NetConfig { port: 80, retries: 2 };
+    let p = ParseConfig { width: -7, strict: true };
+    println(network::utils::normalize(80));
+    println(parsing::utils::normalize(-80));
+    println(network::utils::describe(borrow n));
+    println(describe_parse(borrow p));
+    let d = default_config();
+    println(network::utils::describe(borrow d));
+}

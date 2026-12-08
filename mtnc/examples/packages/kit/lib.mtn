@@ -1,0 +1,16 @@
+// A tiny library used by `concurrent_pipeline`: a counter shared between tasks (Arc<Mutex<..>>) and a helper that
+// applies a closure (a `fn` value) to a number.
+pub struct Counter { pub total: Arc<Mutex<i64>> }
+
+pub fn new_counter() -> Counter { Counter { total: Arc::new(Mutex::new(0)) } }
+
+pub fn share(c: borrow Counter) -> Counter { Counter { total: c.total.clone() } }
+
+pub fn add(c: borrow Counter, n: i64) {
+    let mut g = c.total.lock();
+    *g = *g + n;
+}
+
+pub fn read(c: borrow Counter) -> i64 { *c.total.lock() }
+
+pub fn apply(f: borrow fn(i64) -> i64, x: i64) -> i64 { f(x) }

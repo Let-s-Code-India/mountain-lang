@@ -1,0 +1,4 @@
+// a second file in the same directory: it reaches its sibling `utils` by the full path from the package root
+use network::utils::Config;
+
+pub fn default_config() -> Config { Config { port: 80, retries: 3 } }

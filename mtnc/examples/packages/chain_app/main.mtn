@@ -1,0 +1,20 @@
+// A binary that uses a library through its `pub use` facade; `chain_base` is reached only through `chain_mid`.
+import chain_mid;
+use chain_mid::{Feet, Meters, Scale};
+
+struct Fathoms { v: i32 }
+
+impl Scale for Fathoms {
+    fn scaled(borrow self, k: i32) -> i32 { self.v * k * 6 }
+}
+
+fn main() {
+    let m = chain_mid::measure(4);
+    let f = Feet { v: 5 };
+    let h = Fathoms { v: 2 };
+    println(chain_mid::twice(borrow m, 10));
+    println(chain_mid::total(borrow m, borrow f));
+    println(chain_mid::twice(borrow h, 2));
+    let x = Meters { v: 1 };
+    println(x.scaled(7));
+}

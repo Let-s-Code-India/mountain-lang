@@ -1,0 +1,6 @@
+// `network::utils` and `parsing::utils` both define `normalize` and `Config`: the module path tells them apart.
+pub struct Config { pub port: i32, pub retries: i32 }
+
+pub fn normalize(x: i32) -> i32 { if x < 1024 { 1024 } else { x } }
+
+pub fn describe(c: borrow Config) -> i32 { normalize(c.port) * 10 + c.retries }

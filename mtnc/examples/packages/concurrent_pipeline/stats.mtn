@@ -1,0 +1,11 @@
+// stage 3: draining a channel into a sum
+pub fn drain(rx: Receiver<i64>) -> i64 {
+    let mut sum: i64 = 0;
+    loop {
+        match rx.recv() {
+            Some(v) => { sum = sum + v; }
+            None => { break; }
+        }
+    }
+    sum
+}

@@ -1,0 +1,17 @@
+// stage 2: workers apply a closure from the caller (through the library's `apply`) and count their jobs in a shared Mutex
+import kit;
+
+pub fn run(rx: Receiver<i64>, out: Sender<i64>, f: fn(i64) -> i64, jobs: kit::Counter) -> i64 {
+    let mut mine: i64 = 0;
+    loop {
+        match rx.recv() {
+            Some(v) => {
+                out.send(kit::apply(borrow f, v));
+                kit::add(borrow jobs, 1);
+                mine = mine + 1;
+            }
+            None => { break; }
+        }
+    }
+    mine
+}

@@ -1,0 +1,14 @@
+// The lowest package of a three-package chain: a trait, a generic function and a type.
+pub trait Scale { fn scaled(borrow self, k: i32) -> i32; }
+
+pub struct Meters { pub v: i32 }
+
+impl Scale for Meters {
+    fn scaled(borrow self, k: i32) -> i32 { self.v * k }
+}
+
+pub fn twice<T: Scale>(x: borrow T, k: i32) -> i32 { x.scaled(k) + x.scaled(k) }
+
+pub(package) fn secret() -> i32 { 99 }
+
+pub fn peek() -> i32 { secret() }

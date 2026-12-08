@@ -1,0 +1,9 @@
+// stage 1: a task that sends 1..=n
+pub fn numbers(tx: Sender<i64>, n: i64) -> i64 {
+    let mut i: i64 = 1;
+    while i <= n {
+        tx.send(i);
+        i = i + 1;
+    }
+    n
+}
