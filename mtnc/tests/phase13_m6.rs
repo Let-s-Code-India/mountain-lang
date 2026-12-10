@@ -344,7 +344,7 @@ fn a2_remaining_gates_name_a_later_phase() {
 #[test]
 fn a3_version_banner() {
     let o = mtnc().arg("--version").output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "mtnc 1.0.0-dev (Phase 13 — atomics, locks, channels, select)");
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "mtnc 1.0.0-dev (Phase 14 — modules and packages)");
     assert!(o.status.success());
 }
 
