@@ -10,11 +10,11 @@ Phases 1–12 are done and confirmed by CI. **Phase 13 (atomics, locks, channels
 awaiting the manager's confirmation of a real CI log: `Drop`, raw-pointer methods, `dyn Trait<T>`,
 `Rc<dyn T>`/`Arc<dyn T>`, `Atomic<T>` with memory orderings, `Spinlock`/`Mutex`/`RwLock`, `channel`,
 `select`, `volatile`, and the lock-free stack and queue examples** (`mtnc --version` →
-`mtnc 1.0.0-dev (Phase 13 — atomics, locks, channels, select)`). Runnable samples are in
+`mtnc 1.0.0-dev (Phase 14 — modules and packages)`). Runnable samples are in
 `mtnc/examples/concurrency/` and `mtnc/examples/memory/`; `PROGRESS.md` has the full record,
 `mtnc/runtime/mtn_rt.c` is the embedded C runtime that is linked into programs that use tasks, futures,
 actors, locks or channels.
-Phase 14 (modules and packages) is in progress: see the "Packages" section below. Not yet available (scheduled): `wasm32` (15), the standard library and prelude (16),
+Phase 14 (modules and packages) is built: see the "Packages" section below. Not yet available (scheduled): `wasm32` (15), the standard library and prelude (16),
 and the rest of the roadmap (Document 25 §2).
 
 ## Packages
