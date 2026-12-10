@@ -36,7 +36,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "--version" | "-V" => {
-            println!("mtnc 1.0.0-dev (Phase 13 — atomics, locks, channels, select)");
+            println!("mtnc 1.0.0-dev (Phase 14 — modules and packages)");
             ExitCode::SUCCESS
         }
         "test" | "bench" | "doc" | "fmt" => {
