@@ -23,6 +23,8 @@ pub struct Parser {
     /// scrutinees, so `if x { ... }` isn't misparsed as a struct literal
     /// `x { }` followed by a block. See `parse_expr_no_struct_lit`.
     struct_lit_allowed: bool,
+    /// > 0 while a function/closure body (a block) is being parsed: items found there are statements
+    body_depth: u32,
     pub errors: Vec<ParseError>,
 }
 
@@ -37,7 +39,7 @@ impl Parser {
             .into_iter()
             .filter(|t| !matches!(t.kind, TokenKind::DocComment(_)))
             .collect();
-        Parser { tokens, pos: 0, struct_lit_allowed: true, errors: Vec::new() }
+        Parser { tokens, pos: 0, struct_lit_allowed: true, body_depth: 0, errors: Vec::new() }
     }
 
     // ---------- token stream helpers ----------
@@ -334,6 +336,11 @@ impl Parser {
             ItemKind::Mod(self.parse_mod_decl()?)
         } else if self.check_kw(Keyword::Use) {
             ItemKind::Use(self.parse_use_decl()?)
+        } else if self.check_kw(Keyword::Import) && matches!(self.peek_at(1), TokenKind::Str(_)) {
+            if self.body_depth > 0 {
+                return self.error("`import \"js\"` is only allowed at module level inside a `#target(wasm)` block, not inside a function body (Document 21 §9.5a)");
+            }
+            ItemKind::Fn(self.parse_import_js()?)
         } else if self.check_kw(Keyword::Import) {
             ItemKind::Import(self.parse_import_decl()?)
         } else if self.check_kw(Keyword::Const) {
@@ -359,12 +366,49 @@ impl Parser {
         } else if self.check_kw(Keyword::Actor) {
             ItemKind::Actor(self.parse_actor_decl()?)
         } else if self.check_kw(Keyword::Export) {
-            return self.error("`export` (a WebAssembly export) is not yet supported — Phase 15 (Document 25 §2.5)".to_string());
+            if self.body_depth > 0 {
+                return self.error("`export` is only allowed on a function at module level, not inside a function body (Document 21 §9.3)");
+            }
+            self.advance();
+            if !(self.check_kw(Keyword::Fn) || self.check_kw(Keyword::Async)) {
+                return self.error("`export` can only be written before `fn` or `async fn` (Document 21 §9.3)");
+            }
+            let mut f = self.parse_fn_decl()?;
+            f.is_export = true;
+            ItemKind::Fn(f)
         } else {
             return self.error(format!("expected item, found {:?}", self.peek_kind()));
         };
 
         Ok(Item { attrs, visibility, kind, span, module: None })
+    }
+
+    /// `import "js" [async] fn name(params) [-> ret];` and `import "js:NAME" ...` (Document 23 §17.19, §17.20).
+    fn parse_import_js(&mut self) -> ParseResult<FnDecl> {
+        self.expect_kw(Keyword::Import)?;
+        let TokenKind::Str(raw) = self.peek_kind().clone() else { unreachable!() };
+        let text = raw.trim_matches('"').to_string();
+        let namespace = if text == "js" {
+            None
+        } else if let Some(ns) = text.strip_prefix("js:") {
+            let ok = !ns.is_empty() && ns.chars().next().map_or(false, |c| c.is_ascii_alphabetic() || c == '_') && ns.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !ok {
+                return self.error(format!("unknown import namespace \"{}\": after `js:` there must be one identifier, as in \"js:console\" (Document 21 §9.12 item 10)", text));
+            }
+            Some(ns.to_string())
+        } else {
+            return self.error(format!("unknown import namespace \"{}\": the namespace is \"js\" or \"js:NAME\" (Document 21 §9.12 item 10)", text));
+        };
+        self.advance();
+        if !(self.check_kw(Keyword::Fn) || self.check_kw(Keyword::Async)) {
+            return self.error("`import \"js\"` must be followed by `fn` or `async fn` (Document 23 §17.20)");
+        }
+        let mut f = self.parse_fn_decl()?;
+        if f.body.is_some() {
+            return self.error("an `import \"js\"` declaration has no body: end it with `;` (Document 21 §9.5a)");
+        }
+        f.js_import = Some(JsImport { namespace });
+        Ok(f)
     }
 
     fn parse_target_kind(&mut self) -> ParseResult<TargetKind> {
@@ -390,6 +434,9 @@ impl Parser {
         self.expect_delim(Delim::LBrace)?;
         let mut items = Vec::new();
         while !self.check_delim(Delim::RBrace) && !self.at_end() {
+            if !item_start_keyword(self.peek_kind()) && !self.check_kw(Keyword::Export) {
+                return self.error("a `#target` block at module level holds items only; statements belong in a `#target` block inside a function body (Document 21 §9.2, §9.14)");
+            }
             items.push(self.parse_item()?);
         }
         self.expect_delim(Delim::RBrace)?;
@@ -536,10 +583,19 @@ impl Parser {
         } else {
             Some(self.parse_block()?)
         };
-        Ok(FnDecl { is_async, name, generics, params, return_type, where_clause, body, visibility: Visibility::Private })
+        Ok(FnDecl { is_async, name, generics, params, return_type, where_clause, body, visibility: Visibility::Private, is_export: false, js_import: None })
+    }
+
+    /// `#target` where a layout or signature element must stand (Document 21 §9.14).
+    fn reject_target_here(&self) -> ParseResult<()> {
+        if self.check_op(Op::Hash) {
+            return self.error("a layout or signature must not depend on the target; write two functions instead (Document 21 §9.14)");
+        }
+        Ok(())
     }
 
     fn parse_param(&mut self) -> ParseResult<Param> {
+        self.reject_target_here()?;
         if self.eat_op(Op::DotDot) {
             // variadic: "..." IDENT ":" type  -- lexer produces DotDot
             // then a separate Dot for the third '.'; accept either
@@ -611,6 +667,7 @@ impl Parser {
             self.expect_delim(Delim::LBrace)?;
             let mut fields = Vec::new();
             while !self.check_delim(Delim::RBrace) {
+                self.reject_target_here()?;
                 let pub_as_name = self.check_kw(Keyword::Pub) && matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(TokenKind::Delim(Delim::Colon)));
                 let visibility = if pub_as_name { Visibility::Private } else { self.parse_visibility()? };
                 let name = self.expect_decl_name("field")?;
@@ -632,6 +689,7 @@ impl Parser {
         self.expect_delim(Delim::LBrace)?;
         let mut variants = Vec::new();
         while !self.check_delim(Delim::RBrace) {
+            self.reject_target_here()?;
             let vname = self.expect_word()?;
             let mut data = Vec::new();
             if self.eat_delim(Delim::LParen) {
@@ -1292,14 +1350,25 @@ impl Parser {
     // ---------- statements & blocks ----------
 
     fn parse_block(&mut self) -> ParseResult<Block> {
+        self.body_depth += 1;
+        let r = self.parse_block_inner();
+        self.body_depth -= 1;
+        r
+    }
+
+    fn parse_block_inner(&mut self) -> ParseResult<Block> {
         self.expect_delim(Delim::LBrace)?;
         let mut stmts = Vec::new();
         let mut tail = None;
         while !self.check_delim(Delim::RBrace) && !self.at_end() {
             if self.check_op(Op::Hash) {
-                let (kind, items) = self.parse_target_block_items()?;
-                let inner_stmts = items.into_iter().map(|i| Stmt::Item(Box::new(i))).collect();
-                stmts.push(Stmt::TargetBlock(kind, Block { stmts: inner_stmts, tail: None }));
+                // statement position: the block holds statements, spliced into this block later (Document 21 §9.14)
+                let kind = self.parse_target_kind()?;
+                let inner = self.parse_block()?;
+                if inner.tail.is_some() {
+                    return self.error("a `#target` block cannot supply the tail expression of the enclosing block; write the expression after the block (Document 21 §9.14)");
+                }
+                stmts.push(Stmt::TargetBlock(kind, inner));
                 continue;
             }
             if item_start_keyword(self.peek_kind()) {
@@ -1831,6 +1900,9 @@ impl Parser {
             }
             return Ok(base);
         }
+        if self.check_op(Op::Hash) {
+            return self.error("`#target` can only surround items or statements (Document 21 §9.2, §9.14)");
+        }
         self.error(format!("expected expression, found {:?}", self.peek_kind()))
     }
 
@@ -1925,6 +1997,7 @@ impl Parser {
         self.expect_delim(Delim::LBrace)?;
         let mut arms = Vec::new();
         while !self.check_delim(Delim::RBrace) {
+            self.reject_target_here()?;
             let mut patterns = vec![self.parse_pattern()?];
             while self.eat_op(Op::Pipe) {
                 patterns.push(self.parse_pattern()?);
@@ -2125,7 +2198,7 @@ fn item_start_keyword(kind: &TokenKind) -> bool {
         Keyword::Fn | Keyword::Async | Keyword::Struct | Keyword::Enum | Keyword::Trait
         | Keyword::Impl | Keyword::Mod | Keyword::Use | Keyword::Import | Keyword::Const
         | Keyword::Static | Keyword::Type | Keyword::Table | Keyword::Index | Keyword::Schema
-        | Keyword::Ui | Keyword::Component | Keyword::Server | Keyword::Actor | Keyword::Pub
+        | Keyword::Ui | Keyword::Component | Keyword::Server | Keyword::Actor | Keyword::Pub | Keyword::Export
     )) || matches!(kind, TokenKind::Op(Op::At) | TokenKind::Op(Op::Hash))
 }
 

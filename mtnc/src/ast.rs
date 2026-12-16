@@ -138,6 +138,19 @@ pub struct FnDecl {
     /// Written `pub` / `pub(package)` before a method of an `impl` block (Document 15 §8.5); `Private`
     /// everywhere else (an item's own visibility lives in `Item::visibility`, a trait method follows its trait).
     pub visibility: Visibility,
+    /// `export fn` (Document 21 §9.3, Document 23 §17.19): an entry point of the WebAssembly module.
+    /// On native it is an ordinary function.
+    pub is_export: bool,
+    /// `import "js" fn ...;` / `import "js:NAME" fn ...;` (Document 21 §9.5a): a function the JavaScript host
+    /// supplies. Such a declaration has no body.
+    pub js_import: Option<JsImport>,
+}
+
+/// The host namespace of an `import "js..."` declaration (Document 21 §9.12 item 10).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsImport {
+    /// `None` for `"js"` (looked up in `imports.js`, then `globalThis`); `Some("console")` for `"js:console"`.
+    pub namespace: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

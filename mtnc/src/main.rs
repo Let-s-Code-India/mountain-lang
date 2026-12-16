@@ -11,6 +11,7 @@
 
 use mtnc::codegen::Options;
 use mtnc::driver;
+use mtnc::driver::Target;
 use mtnc::package::PackageKind;
 use std::env;
 use std::fs;
@@ -56,9 +57,9 @@ fn main() -> ExitCode {
     }
 }
 
-const USAGE: &str = "Usage: mtnc check [path] [--locked]
-       mtnc build [path] [-o <out>] [--release] [--emit-ir] [--locked]
-       mtnc run   [path] [--release] [--locked] [-- <program arguments>]
+const USAGE: &str = "Usage: mtnc check [path] [--target native|wasm] [--locked]
+       mtnc build [path] [--target native|wasm] [-o <out>] [--release] [--emit-ir] [--locked]
+       mtnc run   [path] [--target native|wasm] [--release] [--locked] [-- <program arguments>]
        mtnc --version | --help";
 
 const HELP: &str = "mtnc - the Mountain compiler
@@ -71,7 +72,8 @@ Commands:
 path: a package directory (has mountain.toml), a .mtn file, or any directory; default: .
 
 Options:
-  -o <out>       build: where to write the executable
+  --target <t>   native (default) or wasm: the platform to check/build for (wasm = wasm32-unknown-unknown, Document 21)
+  -o <out>       build: where to write the executable (with --target wasm: the output directory)
   --release      build/run: optimise
   --emit-ir      build: print the LLVM IR instead of compiling
   --locked       fail instead of writing mountain.lock (use the recorded versions only)
@@ -79,6 +81,33 @@ Options:
   --help, -h     print this text
 
 Environment: MTN_HOME = cache of git dependencies (default ~/.mountain)";
+
+/// Reads the value of `--target` at `args[*i]` (the flag itself); strict: one value, given once.
+fn parse_target_flag(cmd: &str, args: &[String], i: &mut usize, slot: &mut Option<Target>) -> Result<(), ExitCode> {
+    if slot.is_some() {
+        eprintln!("mtnc {}: the option `--target` is given twice", cmd);
+        return Err(ExitCode::FAILURE);
+    }
+    *i += 1;
+    match args.get(*i).map(|s| s.as_str()) {
+        Some("native") => *slot = Some(Target::Native),
+        Some("wasm") => *slot = Some(Target::Wasm),
+        Some(other) => {
+            eprintln!("mtnc {}: unknown target '{}': `--target` is `native` or `wasm`", cmd, other);
+            return Err(ExitCode::FAILURE);
+        }
+        None => {
+            eprintln!("mtnc {}: `--target` needs a value: `native` or `wasm`", cmd);
+            return Err(ExitCode::FAILURE);
+        }
+    }
+    Ok(())
+}
+
+fn threads_error(cmd: &str) -> ExitCode {
+    eprintln!("mtnc {}: `--threads` (WebAssembly threads) is planned for Phase 22 (Document 21 §9.10a); this build supports single-threaded wasm only", cmd);
+    ExitCode::FAILURE
+}
 
 fn print_usage() {
     eprintln!("{}", USAGE);
@@ -92,8 +121,8 @@ fn report(path: &Path, errors: &[String]) {
 }
 
 /// Loads and checks the package in `dir`; prints every diagnostic. `Ok(name)` if it is clean.
-fn check_package_dir(dir: &Path, locked: bool) -> Result<(String, PackageKind, Vec<(PathBuf, usize)>), ()> {
-    let (unit, root) = match driver::load_project_unit(dir, locked) {
+fn check_package_dir(dir: &Path, locked: bool, target: Target) -> Result<(String, PackageKind, Vec<(PathBuf, usize)>), ()> {
+    let (unit, root) = match driver::load_project_unit_for(dir, locked, target) {
         Ok(u) => u,
         Err(errs) => {
             for e in errs {
@@ -124,9 +153,21 @@ fn check_package_dir(dir: &Path, locked: bool) -> Result<(String, PackageKind, V
 /// `mtnc check`: front end only.
 fn cmd_check(args: &[String]) -> ExitCode {
     let mut locked = false;
+    let mut target_opt: Option<Target> = None;
     let mut input: Option<&String> = None;
-    for a in args {
+    let mut ai = 0;
+    while ai < args.len() {
+        let a = &args[ai];
+        ai += 1;
         match a.as_str() {
+            "--target" => {
+                ai -= 1;
+                if let Err(c) = parse_target_flag("check", args, &mut ai, &mut target_opt) {
+                    return c;
+                }
+                ai += 1;
+            }
+            "--threads" => return threads_error("check"),
             "--locked" => {
                 if locked {
                     eprintln!("mtnc check: the option `--locked` is given twice");
@@ -147,6 +188,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
             }
         }
     }
+    let target = target_opt.unwrap_or(Target::Native);
     let root = match input {
         Some(p) => PathBuf::from(p),
         None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -178,7 +220,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
     for (path, is_package) in &units {
         if *is_package {
             packages += 1;
-            match check_package_dir(path, locked) {
+            match check_package_dir(path, locked, target) {
                 Ok((name, kind, n)) => {
                     for (d, c) in n {
                         counted.insert(d, c);
@@ -193,7 +235,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
         loose += 1;
         match fs::read_to_string(path) {
             Ok(src) => {
-                if let Err(errors) = driver::check_source(&src) {
+                if let Err(errors) = driver::check_source_for(&src, target) {
                     failed += 1;
                     report(path, &errors);
                 }
@@ -259,9 +301,16 @@ fn cmd_build(args: &[String], run: bool) -> ExitCode {
     let mut opts = Options::default();
     let mut emit_ir = false;
     let mut locked = false;
+    let mut target_opt: Option<Target> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--target" => {
+                if let Err(c) = parse_target_flag(name, args, &mut i, &mut target_opt) {
+                    return c;
+                }
+            }
+            "--threads" => return threads_error(name),
             "--release" => {
                 if opts.release {
                     return dup(name, "--release");
@@ -317,6 +366,10 @@ fn cmd_build(args: &[String], run: bool) -> ExitCode {
         i += 1;
     }
     let input = input.unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let target = target_opt.unwrap_or(Target::Native);
+    if target == Target::Wasm {
+        return build_wasm(&input, name, locked);
+    }
     if input.is_dir() && input.join("mountain.toml").is_file() {
         return build_package(&input, name, run, out, &opts, emit_ir, args, locked);
     }
@@ -351,6 +404,35 @@ fn cmd_build(args: &[String], run: bool) -> ExitCode {
         return ExitCode::FAILURE;
     }
     finish_build(&exe, run, args)
+}
+
+/// `--target wasm` for `build` / `run`. Milestone M0: the program is fully checked for wasm, the module itself is
+/// produced from milestone M1 on.
+fn build_wasm(input: &Path, cmd: &str, locked: bool) -> ExitCode {
+    let ok = if input.is_dir() && input.join("mountain.toml").is_file() {
+        check_package_dir(input, locked, Target::Wasm).is_ok()
+    } else {
+        let source_path = if input.is_dir() { input.join("main.mtn") } else { input.to_path_buf() };
+        match fs::read_to_string(&source_path) {
+            Ok(src) => match driver::check_source_for(&src, Target::Wasm) {
+                Ok(_) => true,
+                Err(errors) => {
+                    report(&source_path, &errors);
+                    false
+                }
+            },
+            Err(e) => {
+                eprintln!("mtnc {}: could not read {}: {}", cmd, source_path.display(), e);
+                false
+            }
+        }
+    };
+    if ok {
+        eprintln!("mtnc {}: the program checks for `--target wasm`, but this build of mtnc cannot produce the .wasm module yet — not yet supported by codegen — Phase 15 (milestone M1)", cmd);
+    } else {
+        eprintln!("mtnc {}: aborting, no module produced", cmd);
+    }
+    ExitCode::FAILURE
 }
 
 fn dup(name: &str, flag: &str) -> ExitCode {

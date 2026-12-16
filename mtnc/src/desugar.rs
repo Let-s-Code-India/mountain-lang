@@ -65,7 +65,7 @@ fn if_children<'a>(i: &'a IfExpr, out: &mut Vec<Child<'a>>) {
     }
 }
 
-fn block_children_mut(b: &mut Block) -> Vec<ChildMut<'_>> {
+pub(crate) fn block_children_mut(b: &mut Block) -> Vec<ChildMut<'_>> {
     let mut out = Vec::new();
     for s in b.stmts.iter_mut() {
         match s {
@@ -821,6 +821,8 @@ impl Ctx<'_> {
                 where_clause: WhereClause::default(),
                 body: Some(try_block),
                 visibility: Visibility::Private,
+                is_export: false,
+                js_import: None,
             }),
             span: crate::token::Span { line: 0, col: 0 },
             module: None,

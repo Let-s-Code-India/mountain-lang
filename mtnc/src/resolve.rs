@@ -157,6 +157,8 @@ pub struct ResolveInfo {
     pub files: BTreeMap<Vec<String>, Option<String>>,
     /// struct fields and inherent methods with their visibility (checked after the type checker; M3)
     pub members: Members,
+    /// names defined only inside `#target` blocks of the other target -> that target (Document 21 §9.14 rule 3)
+    pub dropped: BTreeMap<String, String>,
 }
 
 pub struct Resolved {
@@ -283,6 +285,15 @@ fn parse_mangled(s: &str) -> Option<(String, Vec<String>, usize)> {
     Some((s[..name_end].to_string(), segs, pos))
 }
 
+/// The plain item name of a (possibly mangled) item name: `helper_M7network` -> `helper` (Document 21 §9.3: the
+/// export name is the plain item name).
+pub fn plain_name(mangled: &str) -> String {
+    match parse_mangled(mangled) {
+        Some((name, _, used)) if used == mangled.len() => name,
+        _ => mangled.to_string(),
+    }
+}
+
 /// Replaces every mangled name in `text` by its source form (`helper_M7network` -> `network::helper`).
 pub fn demangle(text: &str) -> String {
     if !text.contains("_M") && !text.contains("_Q") {
@@ -371,6 +382,23 @@ impl ResolveInfo {
 
     /// Demangles one diagnostic and, for a package, adds `--> file (module a::b)` to type and borrow errors.
     pub fn annotate(&self, msg: &str) -> String {
+        let text = self.annotate_inner(msg);
+        // Document 21 §9.14 rule 3: say where a missing name is defined
+        if !self.dropped.is_empty() {
+            let first_end = text.find('\n').unwrap_or(text.len());
+            let first = &text[..first_end];
+            if ["undefined", "unknown", "not defined", "not found", "cannot find"].iter().any(|w| first.contains(w)) {
+                for (name, tn) in &self.dropped {
+                    if first.contains(&format!("`{}`", name)) {
+                        return format!("{} (it is defined only under `#target({})`){}", first, tn, &text[first_end..]);
+                    }
+                }
+            }
+        }
+        text
+    }
+
+    fn annotate_inner(&self, msg: &str) -> String {
         let shown = demangle(msg);
         if self.single_file {
             return shown;
@@ -2202,7 +2230,7 @@ pub fn resolve_packages(units: Vec<PackageUnit>, single_file: bool) -> Result<Re
     }
     members.method_modules = r.method_mods.clone();
     members.root_functions = r.modules[0].defs.iter().filter(|(_, d)| r.defs[**d].kind == "function").map(|(n, _)| n.clone()).collect();
-    Ok(Resolved { program, info: ResolveInfo { single_file: r.single, files, members } })
+    Ok(Resolved { program, info: ResolveInfo { single_file: r.single, files, members, dropped: BTreeMap::new() } })
 }
 
 /// Convenience for a loose file: one root module.

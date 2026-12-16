@@ -30,4 +30,6 @@ pub mod visibility;
 pub mod scope;
 pub mod token;
 pub mod toml;
+pub mod target;
 pub mod types;
+pub mod wasmrules;

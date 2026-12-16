@@ -8,9 +8,10 @@ use crate::codegen::{Codegen, Options};
 use crate::desugar;
 use crate::lexer;
 use crate::parser::parse_program;
+pub use crate::target::Target;
 use crate::types::TypeChecker;
 use inkwell::context::Context;
-use inkwell::targets::{CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine};
+use inkwell::targets::{CodeModel, FileType, InitializationConfig, RelocMode, Target as LlvmTarget, TargetMachine};
 use inkwell::OptimizationLevel;
 use std::path::Path;
 use std::process::Command;
@@ -88,7 +89,7 @@ pub struct Unit {
     pub package_files: Vec<(std::path::PathBuf, usize)>,
 }
 
-fn lex_and_parse(src: &str, file: Option<&str>) -> Result<(Program, bool), Vec<String>> {
+fn lex_and_parse(src: &str, file: Option<&str>, target: Target, dropped: &mut std::collections::BTreeMap<String, String>) -> Result<(Program, bool), Vec<String>> {
     let (tokens, lex_errs) = lexer::tokenize(src);
     let at = |e: String| -> String {
         match file {
@@ -100,17 +101,35 @@ fn lex_and_parse(src: &str, file: Option<&str>) -> Result<(Program, bool), Vec<S
         return Err(lex_errs.iter().map(|d| at(d.to_string())).collect());
     }
     let wants_async = tokens.iter().any(|t| matches!(&t.kind, crate::token::TokenKind::Ident(n) if n == "yieldNow" || n == "sleepMs"));
-    let (program, parse_errs) = parse_program(tokens);
+    let (mut program, parse_errs) = parse_program(tokens);
     if !parse_errs.is_empty() {
         return Err(parse_errs.iter().map(|e| at(format!("error: {} --> {}", e.message, e.span))).collect());
+    }
+    // Document 21 §9.2, §9.14: `#target` blocks of the other target are dropped, those of this target are spliced in,
+    // before name resolution
+    let mut target_errs = Vec::new();
+    program.items = crate::target::filter_items(std::mem::take(&mut program.items), target, &mut target_errs, dropped);
+    if !target_errs.is_empty() {
+        return Err(target_errs.into_iter().map(at).collect());
     }
     Ok((program, wants_async))
 }
 
 /// A loose `.mtn` file: a package with one root module.
 pub fn load_single(src: &str) -> Result<Unit, Vec<String>> {
-    let (program, wants_async) = lex_and_parse(src, None)?;
-    let r = crate::resolve::resolve_single(program, "")?;
+    load_single_for(src, Target::Native)
+}
+
+/// Like `load_single` for the given `--target`.
+pub fn load_single_for(src: &str, target: Target) -> Result<Unit, Vec<String>> {
+    let mut dropped = std::collections::BTreeMap::new();
+    let (program, wants_async) = lex_and_parse(src, None, target, &mut dropped)?;
+    let mut r = crate::resolve::resolve_single(program, "")?;
+    r.info.dropped = dropped;
+    let rule_errors = crate::wasmrules::check(&r.program, &r.info);
+    if !rule_errors.is_empty() {
+        return Err(rule_errors);
+    }
     Ok(Unit { program: r.program, wants_async, info: r.info, package_files: Vec::new() })
 }
 
@@ -118,11 +137,17 @@ pub fn load_single(src: &str) -> Result<Unit, Vec<String>> {
 /// parsed, then one name-resolution pass builds the flat program. All errors of all files are returned together.
 /// `locked` is `--locked`: `mountain.lock` must be current (it is written when missing or stale otherwise).
 pub fn load_project_unit(root: &std::path::Path, locked: bool) -> Result<(Unit, crate::project::ProjectPackage), Vec<String>> {
+    load_project_unit_for(root, locked, Target::Native)
+}
+
+/// Like `load_project_unit` for the given `--target`.
+pub fn load_project_unit_for(root: &std::path::Path, locked: bool, target: Target) -> Result<(Unit, crate::project::ProjectPackage), Vec<String>> {
     use crate::package::PackageKind;
     let project = crate::project::load_project(root, locked)?;
     crate::project::sync_lock(&project, root, locked)?;
     let mut errors = Vec::new();
     let mut wants_async = false;
+    let mut dropped_all = std::collections::BTreeMap::new();
     let mut units: Vec<crate::resolve::PackageUnit> = Vec::new();
     for (k, pp) in project.packages.iter().enumerate() {
         let pkg = &pp.pkg;
@@ -149,7 +174,7 @@ pub fn load_project_unit(root: &std::path::Path, locked: bool) -> Result<(Unit, 
                             errors.push(format!("error: could not read {}: {}", shown, e));
                             continue;
                         }
-                        Ok(src) => match lex_and_parse(&src, Some(&shown)) {
+                        Ok(src) => match lex_and_parse(&src, Some(&shown), target, &mut dropped_all) {
                             Ok((p, wa)) => {
                                 wants_async |= wa;
                                 p.items
@@ -175,7 +200,12 @@ pub fn load_project_unit(root: &std::path::Path, locked: bool) -> Result<(Unit, 
     if !errors.is_empty() {
         return Err(errors);
     }
-    let r = crate::resolve::resolve_packages(units, false)?;
+    let mut r = crate::resolve::resolve_packages(units, false)?;
+    r.info.dropped = dropped_all;
+    let rule_errors = crate::wasmrules::check(&r.program, &r.info);
+    if !rule_errors.is_empty() {
+        return Err(rule_errors);
+    }
     let root_pkg = &project.packages[0];
     // a binary package needs `fn main` in its root module
     if root_pkg.pkg.kind == PackageKind::Binary {
@@ -194,6 +224,11 @@ pub fn load_project_unit(root: &std::path::Path, locked: bool) -> Result<(Unit, 
 
 pub fn check_source(src: &str) -> Result<Checked, Vec<String>> {
     check_unit(load_single(src)?)
+}
+
+/// `check_source` for the given `--target` (`mtnc check --target wasm`).
+pub fn check_source_for(src: &str, target: Target) -> Result<Checked, Vec<String>> {
+    check_unit(load_single_for(src, target)?)
 }
 
 /// Type and borrow checks of a resolved unit. Every diagnostic is demangled; for a package it also names
@@ -291,9 +326,9 @@ fn check_parsed(mut program: Program, wants_async_leaves: bool, info: &crate::re
 }
 
 fn machine(release: bool) -> Result<TargetMachine, String> {
-    Target::initialize_native(&InitializationConfig::default())?;
+    LlvmTarget::initialize_native(&InitializationConfig::default())?;
     let triple = TargetMachine::get_default_triple();
-    let target = Target::from_triple(&triple).map_err(|e| e.to_string())?;
+    let target = LlvmTarget::from_triple(&triple).map_err(|e| e.to_string())?;
     target
         .create_target_machine(
             &triple,
@@ -320,8 +355,9 @@ fn recheck(program: &Program, what: &str) -> Result<TypeChecker, Vec<String>> {
 /// Front end + desugaring + IR generation, then `f` is given the finished
 /// (verified) module. Everything LLVM-related lives inside this call.
 fn with_module<T>(unit: Unit, opts: &Options, f: impl FnOnce(&inkwell::module::Module, &TargetMachine) -> Result<T, Vec<String>>) -> Result<T, Vec<String>> {
-    // later stages talk about mangled names too
-    with_module_inner(unit, opts, f).map_err(|es| es.iter().map(|e| crate::resolve::demangle(e)).collect())
+    // later stages talk about mangled names too (and may name something that exists only under the other target)
+    let info = unit.info.clone();
+    with_module_inner(unit, opts, f).map_err(|es| es.iter().map(|e| info.annotate(e)).collect())
 }
 
 fn with_module_inner<T>(unit: Unit, opts: &Options, f: impl FnOnce(&inkwell::module::Module, &TargetMachine) -> Result<T, Vec<String>>) -> Result<T, Vec<String>> {
