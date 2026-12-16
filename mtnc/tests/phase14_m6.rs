@@ -401,10 +401,7 @@ fn the_remaining_gates_of_this_phase_name_their_phase() {
     write(&d.path, "main.mtn", "use std::io;\nfn main() {}\n");
     let o = mtnc().arg("check").arg(d.path.join("main.mtn")).output().unwrap();
     assert!(text(&o).contains("not yet supported — Phase 16"), "{}", text(&o));
-    // WebAssembly `export` = Phase 15
-    write(&d.path, "main.mtn", "export fn f() {}\nfn main() {}\n");
-    let o = mtnc().arg("check").arg(d.path.join("main.mtn")).output().unwrap();
-    assert!(text(&o).contains("not yet supported — Phase 15"), "{}", text(&o));
+    // (the WebAssembly `export` gate of Phase 14 is gone: Phase 15 M0 builds `export`, see tests/phase15_m0.rs)
     // the registry = after Phase 25
     let p = d.path.join("pk");
     write(&p, "mountain.toml", &manifest("pk", "net = \"1.0\""));
