@@ -368,7 +368,7 @@ fn cmd_build(args: &[String], run: bool) -> ExitCode {
     let input = input.unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let target = target_opt.unwrap_or(Target::Native);
     if target == Target::Wasm {
-        return build_wasm(&input, name, locked);
+        return build_wasm(&input, name, run, out, &opts, emit_ir, args, locked);
     }
     if input.is_dir() && input.join("mountain.toml").is_file() {
         return build_package(&input, name, run, out, &opts, emit_ir, args, locked);
@@ -406,33 +406,160 @@ fn cmd_build(args: &[String], run: bool) -> ExitCode {
     finish_build(&exe, run, args)
 }
 
-/// `--target wasm` for `build` / `run`. Milestone M0: the program is fully checked for wasm, the module itself is
-/// produced from milestone M1 on.
-fn build_wasm(input: &Path, cmd: &str, locked: bool) -> ExitCode {
-    let ok = if input.is_dir() && input.join("mountain.toml").is_file() {
-        check_package_dir(input, locked, Target::Wasm).is_ok()
-    } else {
-        let source_path = if input.is_dir() { input.join("main.mtn") } else { input.to_path_buf() };
-        match fs::read_to_string(&source_path) {
-            Ok(src) => match driver::check_source_for(&src, Target::Wasm) {
-                Ok(_) => true,
-                Err(errors) => {
-                    report(&source_path, &errors);
-                    false
-                }
-            },
-            Err(e) => {
-                eprintln!("mtnc {}: could not read {}: {}", cmd, source_path.display(), e);
-                false
+/// `--target wasm` for `build` / `run` (Document 21 §9.1): checks the program for wasm, then writes
+/// `<out>/<name>.wasm` + glue; `run` builds into a temporary directory and starts it with Node.
+fn build_wasm(input: &Path, cmd: &str, run: bool, out: Option<PathBuf>, opts: &Options, emit_ir: bool, args: &[String], locked: bool) -> ExitCode {
+    let is_pkg = input.is_dir() && input.join("mountain.toml").is_file();
+    let print_errs = |errs: Vec<String>| {
+        for e in errs {
+            if e.starts_with("error:") {
+                eprintln!("{}", e);
+            } else {
+                eprintln!("error: {}", e);
             }
         }
-    };
-    if ok {
-        eprintln!("mtnc {}: the program checks for `--target wasm`, but this build of mtnc cannot produce the .wasm module yet — not yet supported by codegen — Phase 15 (milestone M1)", cmd);
-    } else {
         eprintln!("mtnc {}: aborting, no module produced", cmd);
+    };
+    let (unit, name, default_dir, source_path): (driver::Unit, String, PathBuf, Option<PathBuf>) = if is_pkg {
+        let (unit, root) = match driver::load_project_unit_for(input, locked, Target::Wasm) {
+            Ok(u) => u,
+            Err(errs) => {
+                print_errs(errs);
+                return ExitCode::FAILURE;
+            }
+        };
+        let name = root.pkg.manifest.name.clone();
+        if root.pkg.kind == PackageKind::Library {
+            if run {
+                eprintln!("mtnc run: `{}` is a library (lib.mtn) and has no `fn main`; there is nothing to run", name);
+                return ExitCode::FAILURE;
+            }
+            return match driver::check_unit(unit) {
+                Ok(_) => {
+                    eprintln!("mtnc build: library `{}` checked for `--target wasm`; the module of a library (its `export` items) is built from milestone M3 of Phase 15 on", name);
+                    ExitCode::FAILURE
+                }
+                Err(errs) => {
+                    print_errs(errs);
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        let dir = input.join("target").join("wasm").join(&name);
+        (unit, name, dir, None)
+    } else {
+        let source_path = if input.is_dir() { input.join("main.mtn") } else { input.to_path_buf() };
+        let src = match fs::read_to_string(&source_path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("mtnc {}: could not read {}: {}", cmd, source_path.display(), e);
+                return ExitCode::FAILURE;
+            }
+        };
+        let unit = match driver::load_single_for(&src, Target::Wasm) {
+            Ok(u) => u,
+            Err(errors) => {
+                report(&source_path, &errors);
+                eprintln!("mtnc {}: aborting, no module produced", cmd);
+                return ExitCode::FAILURE;
+            }
+        };
+        let stem = source_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "main".to_string());
+        let parent = source_path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let dir = parent.join(format!("{}-wasm", stem));
+        (unit, stem, dir, Some(source_path))
+    };
+    if emit_ir {
+        return match driver::emit_ir_unit_for(unit, opts, Target::Wasm) {
+            Ok(ir) => {
+                println!("{}", ir);
+                ExitCode::SUCCESS
+            }
+            Err(errs) => {
+                match &source_path {
+                    Some(sp) => report(sp, &errs),
+                    None => print_errs(errs),
+                }
+                ExitCode::FAILURE
+            }
+        };
     }
-    ExitCode::FAILURE
+    // the tools are checked before the (slow) compilation, so that a missing one is reported at once
+    if driver::find_clang().is_none() {
+        eprintln!("mtnc {}: {}", cmd, driver::missing_tool_message("clang"));
+        return ExitCode::FAILURE;
+    }
+    if driver::find_wasm_ld().is_none() {
+        eprintln!("mtnc {}: {}", cmd, driver::missing_tool_message("wasm-ld"));
+        return ExitCode::FAILURE;
+    }
+    let node = if run {
+        match find_node() {
+            Ok(n) => Some(n),
+            Err(m) => {
+                eprintln!("mtnc run: {}", m);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    let dir = if run {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        env::temp_dir().join(format!("mtnc_run_wasm_{}_{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)))
+    } else {
+        out.unwrap_or(default_dir)
+    };
+    let dir_existed = dir.exists();
+    if let Err(errs) = driver::build_wasm_unit(unit, &dir, &name, opts) {
+        if !dir_existed {
+            let _ = fs::remove_dir(&dir); // only if it is empty: a failed build leaves no directory behind
+        }
+        match &source_path {
+            Some(sp) => report(sp, &errs),
+            None => {
+                for e in errs {
+                    eprintln!("{}", e);
+                }
+            }
+        }
+        eprintln!("mtnc {}: aborting, no module produced", cmd);
+        return ExitCode::FAILURE;
+    }
+    if !run {
+        println!("mtnc build: wrote {}", dir.join(format!("{}.wasm", name)).display());
+        return ExitCode::SUCCESS;
+    }
+    let extra: Vec<&String> = match args.iter().position(|a| a == "--") {
+        Some(p) => args[p + 1..].iter().collect(),
+        None => Vec::new(),
+    };
+    let status = Command::new(node.unwrap()).arg(dir.join(format!("{}.js", name))).args(extra).status();
+    let _ = fs::remove_dir_all(&dir);
+    match status {
+        Ok(s) => match s.code() {
+            Some(c) => ExitCode::from((c & 0xff) as u8),
+            None => {
+                eprintln!("mtnc run: the program was terminated by a signal");
+                ExitCode::FAILURE
+            }
+        },
+        Err(e) => {
+            eprintln!("mtnc run: could not start `node`: {}", e);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `node` of version 20 or newer (Document 21 §9.1).
+fn find_node() -> Result<String, String> {
+    let out = Command::new("node").arg("--version").output().map_err(|_| "`--target wasm` needs Node.js 20 or newer to run the module (`node` was not found); install it from https://nodejs.org".to_string())?;
+    let v = String::from_utf8_lossy(&out.stdout).trim().trim_start_matches('v').to_string();
+    let major: u32 = v.split('.').next().and_then(|m| m.parse().ok()).unwrap_or(0);
+    if major < 20 {
+        return Err(format!("`--target wasm` needs Node.js 20 or newer to run the module, found `node` {}", if v.is_empty() { "of unknown version".to_string() } else { v }));
+    }
+    Ok("node".to_string())
 }
 
 fn dup(name: &str, flag: &str) -> ExitCode {

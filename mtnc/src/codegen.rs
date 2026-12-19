@@ -1367,7 +1367,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             return Err(CgErr("`fn main` must take no parameters".into()));
         }
         let ft = self.context.i32_type().fn_type(&[], false);
-        let w = self.module.add_function("main", ft, None);
+        let w = self.module.add_function(if self.module.get_triple().as_str().to_string_lossy().starts_with("wasm32") { "__mtn_main" } else { "main" }, ft, None);
         let bb = self.context.append_basic_block(w, "entry");
         self.cur_fn = Some(w);
         self.builder.position_at_end(bb);

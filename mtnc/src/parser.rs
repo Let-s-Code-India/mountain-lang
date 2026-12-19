@@ -238,11 +238,12 @@ impl Parser {
     pub fn parse_program(&mut self) -> Program {
         let mut items = Vec::new();
         while !self.at_end() {
+            let start = self.pos;
             match self.parse_item() {
                 Ok(item) => items.push(item),
                 Err(e) => {
                     self.errors.push(e);
-                    self.synchronize_item();
+                    self.synchronize_item(start);
                 }
             }
         }
@@ -253,7 +254,29 @@ impl Parser {
     /// extended to the parser): on a parse error at item level, skip
     /// tokens until a plausible new-item boundary so one bad top-level
     /// declaration doesn't abort parsing of the whole file.
-    fn synchronize_item(&mut self) {
+    fn synchronize_item(&mut self, start: usize) {
+        // One mistake, one error: if the error came from inside braces of the item that was being parsed, skip to the
+        // end of that item (its closing brace) instead of stopping at the next `;`, which would leave the rest of the
+        // item to be reported again as "expected item".
+        let mut depth: i64 = 0;
+        for t in &self.tokens[start..self.pos.min(self.tokens.len())] {
+            match t.kind {
+                TokenKind::Delim(Delim::LBrace) => depth += 1,
+                TokenKind::Delim(Delim::RBrace) => depth -= 1,
+                _ => {}
+            }
+        }
+        if depth > 0 {
+            while depth > 0 && !self.at_end() {
+                match self.peek_kind() {
+                    TokenKind::Delim(Delim::LBrace) => depth += 1,
+                    TokenKind::Delim(Delim::RBrace) => depth -= 1,
+                    _ => {}
+                }
+                self.advance();
+            }
+            return;
+        }
         while !self.at_end() {
             if self.check_delim(Delim::Semi) {
                 self.advance();
@@ -709,6 +732,24 @@ impl Parser {
         Ok(EnumDecl { name, generics, variants })
     }
 
+    /// `export` in front of a method / actor handler (Document 21 §9.3: free functions only).
+    fn reject_export_member(&mut self) -> ParseResult<()> {
+        if !self.check_kw(Keyword::Export) {
+            return Ok(());
+        }
+        let mut name = None;
+        for k in 1..5 {
+            if matches!(self.peek_at(k), TokenKind::Keyword(Keyword::Fn) | TokenKind::Keyword(Keyword::On)) {
+                if let TokenKind::Ident(n) = self.peek_at(k + 1) {
+                    name = Some(n.clone());
+                }
+                break;
+            }
+        }
+        let what = name.map_or("this member".to_string(), |n| format!("`{}`", n));
+        self.error(format!("`export` marks a free function only: {} is a method or handler; write a free function that calls it (Document 21 §9.3)", what))
+    }
+
     fn parse_trait_decl(&mut self) -> ParseResult<TraitDecl> {
         self.expect_kw(Keyword::Trait)?;
         let name = self.expect_word()?;
@@ -721,6 +762,7 @@ impl Parser {
                 self.expect_delim(Delim::Semi)?;
                 items.push(TraitItem::AssocType(n));
             } else {
+                self.reject_export_member()?;
                 if self.check_kw(Keyword::Pub) {
                     return self.error("a trait method has no visibility of its own: it is as visible as the trait (Document 15 §8.5)");
                 }
@@ -758,7 +800,9 @@ impl Parser {
                 self.expect_delim(Delim::Semi)?;
                 items.push(ImplItem::AssocType(n, ty));
             } else {
+                self.reject_export_member()?;
                 let visibility = self.parse_visibility()?;
+                self.reject_export_member()?;
                 let mut f = self.parse_fn_decl()?;
                 f.visibility = visibility;
                 items.push(ImplItem::Fn(f));
@@ -992,6 +1036,7 @@ impl Parser {
         self.expect_delim(Delim::LBrace)?;
         let mut items = Vec::new();
         while !self.check_delim(Delim::RBrace) {
+            self.reject_export_member()?;
             if self.eat_kw(Keyword::State) {
                 let sname = self.expect_word()?;
                 self.expect_delim(Delim::Colon)?;

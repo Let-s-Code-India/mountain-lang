@@ -32,4 +32,5 @@ pub mod token;
 pub mod toml;
 pub mod target;
 pub mod types;
+pub mod wasmglue;
 pub mod wasmrules;

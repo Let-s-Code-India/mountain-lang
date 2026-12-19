@@ -1,0 +1,571 @@
+/* mtn_rt_wasm.c -- the freestanding Mountain runtime for the wasm32 target (Document 21 §9.1, §9.8).
+ *
+ * No libc, no WASI. Everything the generated code needs from "libc" lives here: memory functions, a tiny
+ * `dprintf`, an allocator, `exit`/`write` through the host (`mtn_host` namespace, Document 21 §9.5), the 128-bit
+ * arithmetic helpers of the compiler runtime, and `pow`/`fmod`.
+ *
+ * M1: bump allocator (never reuses memory). The size-class allocator replaces it in M2.
+ */
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef unsigned long long u64;
+typedef long long i64;
+typedef int i32;
+typedef __SIZE_TYPE__ usize;
+typedef __builtin_va_list va_list;
+#define va_start(a, b) __builtin_va_start(a, b)
+#define va_end(a) __builtin_va_end(a)
+#define va_arg(a, t) __builtin_va_arg(a, t)
+
+#define HOST(name) __attribute__((import_module("mtn_host"), import_name(name)))
+HOST("write") extern void mtn_host_write(i32 fd, const void *p, i32 len);
+HOST("exit") extern void mtn_host_exit(i32 code);
+HOST("nowMs") extern double mtn_host_now_ms(void);
+HOST("fmtF64") extern void mtn_host_fmt_f64(i32 fd, double v, i32 newline);
+
+/* ------------------------------------------------------------------ process ------------------------------- */
+
+__attribute__((noreturn)) void exit(int code) {
+    mtn_host_exit(code);
+    __builtin_unreachable(); /* the host never returns from `exit` (it throws); if it did, trap */
+}
+
+long write(int fd, const void *p, usize n) {
+    mtn_host_write(fd, p, (i32)n);
+    return (long)n;
+}
+
+/* ------------------------------------------------------------------ memory functions ---------------------- */
+
+void *memcpy(void *restrict d, const void *restrict s, usize n) {
+    u8 *dd = d;
+    const u8 *ss = s;
+    while (n--) *dd++ = *ss++;
+    return d;
+}
+
+void *memmove(void *d, const void *s, usize n) {
+    u8 *dd = d;
+    const u8 *ss = s;
+    if (dd == ss || n == 0) return d;
+    if (dd < ss) {
+        while (n--) *dd++ = *ss++;
+    } else {
+        dd += n;
+        ss += n;
+        while (n--) *--dd = *--ss;
+    }
+    return d;
+}
+
+void *memset(void *d, int c, usize n) {
+    u8 *dd = d;
+    while (n--) *dd++ = (u8)c;
+    return d;
+}
+
+int memcmp(const void *a, const void *b, usize n) {
+    const u8 *x = a, *y = b;
+    for (; n; n--, x++, y++)
+        if (*x != *y) return *x < *y ? -1 : 1;
+    return 0;
+}
+
+usize strlen(const char *s) {
+    usize n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+/* ------------------------------------------------------------------ allocator (M1: bump) ------------------- */
+
+extern u8 __heap_base[];
+static usize heap_top; /* next free byte */
+
+static void out_of_memory(void) {
+    static const char m[] = "thread 'main' panicked: out of memory\n";
+    write(2, m, sizeof m - 1);
+    exit(101);
+}
+
+static void *bump(usize size, usize align) {
+    if (align < 16) align = 16;
+    if (heap_top == 0) heap_top = (usize)__heap_base;
+    usize p = (heap_top + align - 1) & ~(align - 1);
+    usize end = p + size;
+    if (end < p) out_of_memory();
+    usize have = (usize)__builtin_wasm_memory_size(0) * 65536u;
+    if (end > have) {
+        usize need = (end - have + 65535u) / 65536u;
+        if (__builtin_wasm_memory_grow(0, need) == (usize)-1) out_of_memory();
+    }
+    heap_top = end;
+    return (void *)p;
+}
+
+void *malloc(usize n) { return bump(n ? n : 1, 16); }
+void *aligned_alloc(usize align, usize n) { return bump(n ? n : 1, align); }
+void free(void *p) { (void)p; }
+
+/* ------------------------------------------------------------------ dprintf ------------------------------- */
+/* Supports exactly what the generated code uses: literal text, %lld %llu %g %s %.*s. A `%g` that is the last
+ * conversion followed by "\n" is handed to the host as one call (the host formats it like C's printf). */
+
+static void put_u64(char *buf, int *len, u64 v) {
+    char tmp[24];
+    int n = 0;
+    do {
+        tmp[n++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    while (n) buf[(*len)++] = tmp[--n];
+}
+
+int dprintf(int fd, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    char buf[128];
+    int len = 0;
+#define FLUSH() do { if (len) { write(fd, buf, (usize)len); len = 0; } } while (0)
+    while (*fmt) {
+        if (*fmt != '%') {
+            if (len == (int)sizeof buf) FLUSH();
+            buf[len++] = *fmt++;
+            continue;
+        }
+        fmt++;
+        if (fmt[0] == 'l' && fmt[1] == 'l' && fmt[2] == 'd') {
+            fmt += 3;
+            i64 v = va_arg(ap, i64);
+            if (len > (int)sizeof buf - 24) FLUSH();
+            if (v < 0) {
+                buf[len++] = '-';
+                put_u64(buf, &len, (u64)0 - (u64)v);
+            } else {
+                put_u64(buf, &len, (u64)v);
+            }
+        } else if (fmt[0] == 'l' && fmt[1] == 'l' && fmt[2] == 'u') {
+            fmt += 3;
+            u64 v = va_arg(ap, u64);
+            if (len > (int)sizeof buf - 24) FLUSH();
+            put_u64(buf, &len, v);
+        } else if (fmt[0] == 'g') {
+            fmt++;
+            double v = va_arg(ap, double);
+            FLUSH();
+            int nl = 0;
+            if (fmt[0] == '\n' && fmt[1] == 0) {
+                nl = 1;
+                fmt++;
+            }
+            mtn_host_fmt_f64(fd, v, nl);
+        } else if (fmt[0] == 's') {
+            fmt++;
+            const char *s = va_arg(ap, const char *);
+            FLUSH();
+            write(fd, s, strlen(s));
+        } else if (fmt[0] == '.' && fmt[1] == '*' && fmt[2] == 's') {
+            fmt += 3;
+            int n = va_arg(ap, int);
+            const char *s = va_arg(ap, const char *);
+            FLUSH();
+            write(fd, s, (usize)n);
+        } else {
+            if (len == (int)sizeof buf) FLUSH();
+            buf[len++] = '%';
+        }
+    }
+    FLUSH();
+    va_end(ap);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ 128-bit helpers ------------------------ */
+
+static inline u64 dbits(double x) { return __builtin_bit_cast(u64, x); }
+static inline double dfrom(u64 b) { return __builtin_bit_cast(double, b); }
+
+typedef unsigned __int128 u128;
+typedef __int128 i128;
+
+static inline u64 lo64(u128 x) { return (u64)x; }
+static inline u64 hi64(u128 x) { return (u64)(x >> 64); }
+
+/* 64x64 -> 128 by 32-bit limbs (no use of `*` on 128-bit values, so nothing here calls back into __multi3) */
+static void mul64(u64 a, u64 b, u64 *hi, u64 *lo) {
+    u64 a0 = a & 0xffffffffu, a1 = a >> 32, b0 = b & 0xffffffffu, b1 = b >> 32;
+    u64 p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    u64 mid = (p00 >> 32) + (p01 & 0xffffffffu) + (p10 & 0xffffffffu);
+    *lo = (p00 & 0xffffffffu) | (mid << 32);
+    *hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
+
+static u128 make(u64 hi, u64 lo) { return ((u128)hi << 64) | lo; }
+
+i128 __multi3(i128 a, i128 b) {
+    u64 al = lo64((u128)a), ah = hi64((u128)a), bl = lo64((u128)b), bh = hi64((u128)b);
+    u64 h, l;
+    mul64(al, bl, &h, &l);
+    h += al * bh + ah * bl;
+    return (i128)make(h, l);
+}
+
+i128 __ashlti3(i128 a, int b) {
+    u64 lo = lo64((u128)a), hi = hi64((u128)a);
+    b &= 127;
+    if (b == 0) return a;
+    if (b >= 64) return (i128)make(lo << (b - 64), 0);
+    return (i128)make((hi << b) | (lo >> (64 - b)), lo << b);
+}
+
+i128 __lshrti3(i128 a, int b) {
+    u64 lo = lo64((u128)a), hi = hi64((u128)a);
+    b &= 127;
+    if (b == 0) return a;
+    if (b >= 64) return (i128)make(0, hi >> (b - 64));
+    return (i128)make(hi >> b, (lo >> b) | (hi << (64 - b)));
+}
+
+i128 __ashrti3(i128 a, int b) {
+    u64 lo = lo64((u128)a), hi = hi64((u128)a);
+    i64 shi = (i64)hi;
+    b &= 127;
+    if (b == 0) return a;
+    if (b >= 64) return (i128)make((u64)(shi >> 63), (u64)(shi >> (b - 64)));
+    return (i128)make((u64)(shi >> b), (lo >> b) | (hi << (64 - b)));
+}
+
+/* unsigned division by shift-and-subtract; also yields the remainder */
+static u128 udivmod(u128 n, u128 d, u128 *rem) {
+    if (hi64(d) == 0 && hi64(n) == 0) {
+        u64 q = lo64(n) / lo64(d);
+        if (rem) *rem = lo64(n) - q * lo64(d);
+        return q;
+    }
+    u128 q = 0, r = 0;
+    for (int i = 127; i >= 0; i--) {
+        r = (u128)__ashlti3((i128)r, 1) | (u128)(((n >> i) & 1) ? 1 : 0);
+        if (r >= d) {
+            r -= d;
+            q |= (u128)1 << i;
+        }
+    }
+    if (rem) *rem = r;
+    return q;
+}
+
+u128 __udivti3(u128 a, u128 b) { return udivmod(a, b, 0); }
+u128 __umodti3(u128 a, u128 b) {
+    u128 r;
+    udivmod(a, b, &r);
+    return r;
+}
+i128 __divti3(i128 a, i128 b) {
+    int neg = (a < 0) != (b < 0);
+    u128 ua = a < 0 ? (u128)0 - (u128)a : (u128)a;
+    u128 ub = b < 0 ? (u128)0 - (u128)b : (u128)b;
+    u128 q = udivmod(ua, ub, 0);
+    return (i128)(neg ? (u128)0 - q : q);
+}
+i128 __modti3(i128 a, i128 b) {
+    u128 ua = a < 0 ? (u128)0 - (u128)a : (u128)a;
+    u128 ub = b < 0 ? (u128)0 - (u128)b : (u128)b;
+    u128 r;
+    udivmod(ua, ub, &r);
+    return (i128)(a < 0 ? (u128)0 - r : r);
+}
+
+/* signed multiply with overflow flag (`llvm.smul.with.overflow.i128`) */
+i128 __muloti4(i128 a, i128 b, int *of) {
+    const u128 TOP = (u128)1 << 127;
+    *of = 0;
+    if ((u128)a == TOP || (u128)b == TOP) {
+        if (a == 0 || b == 0) return 0;
+        if (a == 1) return b;
+        if (b == 1) return a;
+        *of = 1;
+        return __multi3(a, b);
+    }
+    int neg = (a < 0) != (b < 0);
+    u128 ua = a < 0 ? (u128)0 - (u128)a : (u128)a;
+    u128 ub = b < 0 ? (u128)0 - (u128)b : (u128)b;
+    u64 ah = hi64(ua), al = lo64(ua), bh = hi64(ub), bl = lo64(ub);
+    if (ah != 0 && bh != 0) {
+        *of = 1;
+        return __multi3(a, b);
+    }
+    if (bh != 0) { /* make `b` the operand that fits in 64 bits */
+        u64 t = ah; ah = bh; bh = t;
+        t = al; al = bl; bl = t;
+    }
+    u64 h0, l0, h1, l1;
+    mul64(al, bl, &h0, &l0);
+    mul64(ah, bl, &h1, &l1);
+    u64 top = h0 + l1;
+    if (h1 != 0 || top < h0) *of = 1;
+    u128 mag = make(top, l0);
+    if (neg ? mag > TOP : mag >= TOP) *of = 1;
+    return (i128)(neg ? (u128)0 - mag : mag);
+}
+
+/* 128-bit integer <-> float conversions (correct rounding: the top 64 bits plus a sticky bit are converted by
+ * the hardware conversion, then scaled exactly by a power of two) */
+static int clz128(u128 x) { return hi64(x) ? __builtin_clzll(hi64(x)) : 64 + __builtin_clzll(lo64(x)); }
+
+static double u128_to_double(u128 x) {
+    if (x == 0) return 0.0;
+    int n = 128 - clz128(x); /* bit length */
+    if (n <= 64) return (double)lo64(x);
+    int sh = n - 64;
+    u128 top = x >> sh;
+    u64 t = lo64(top) | ((x & (((u128)1 << sh) - 1)) != 0 ? 1u : 0u);
+    double d = (double)t;
+    while (sh > 0) {
+        int k = sh > 1000 ? 1000 : sh;
+        d *= dfrom((u64)(k + 1023) << 52);
+        sh -= k;
+    }
+    return d;
+}
+static float u128_to_float(u128 x) {
+    if (x == 0) return 0.0f;
+    int n = 128 - clz128(x);
+    if (n <= 64) return (float)lo64(x);
+    int sh = n - 64;
+    u128 top = x >> sh;
+    u64 t = lo64(top) | ((x & (((u128)1 << sh) - 1)) != 0 ? 1u : 0u);
+    float d = (float)t;
+    return d * (float)dfrom((u64)(sh + 1023) << 52);
+}
+double __floatuntidf(u128 x) { return u128_to_double(x); }
+double __floattidf(i128 x) { return x < 0 ? -u128_to_double((u128)0 - (u128)x) : u128_to_double((u128)x); }
+float __floatuntisf(u128 x) { return u128_to_float(x); }
+float __floattisf(i128 x) { return x < 0 ? -u128_to_float((u128)0 - (u128)x) : u128_to_float((u128)x); }
+
+static u128 double_to_u128(double a, int *neg, int *sat) {
+    u64 b = dbits(a);
+    *neg = (int)(b >> 63);
+    int e = (int)((b >> 52) & 0x7ff) - 1075;
+    u64 m = (b & ((1ull << 52) - 1)) | (1ull << 52);
+    *sat = 0;
+    if (((b >> 52) & 0x7ff) < 1023) return 0; /* |a| < 1 */
+    if (e >= 76) { *sat = 1; return 0; }       /* |a| >= 2^128 */
+    return e >= 0 ? (u128)m << e : (u128)(m >> -e);
+}
+u128 __fixunsdfti(double a) {
+    int neg, sat;
+    u128 r = double_to_u128(a, &neg, &sat);
+    if (neg) return 0;
+    return sat ? ~(u128)0 : r;
+}
+i128 __fixdfti(double a) {
+    int neg, sat;
+    u128 r = double_to_u128(a, &neg, &sat);
+    const u128 TOP = (u128)1 << 127;
+    if (sat || r > TOP || (r == TOP && !neg)) return (i128)(neg ? TOP : TOP - 1); /* saturate */
+    return (i128)(neg ? (u128)0 - r : r);
+}
+u128 __fixunssfti(float a) { return __fixunsdfti((double)a); }
+i128 __fixsfti(float a) { return __fixdfti((double)a); }
+
+/* ------------------------------------------------------------------ math: fmod, pow ----------------------- */
+
+
+double fmod(double x, double y) {
+    u64 ux = dbits(x), uy = dbits(y);
+    int ex = (int)((ux >> 52) & 0x7ff), ey = (int)((uy >> 52) & 0x7ff);
+    u64 sx = ux >> 63;
+    if ((uy << 1) == 0 || ex == 0x7ff || (uy << 1) > 0x7ffull << 53) return (x * y) / (x * y);
+    if ((ux << 1) <= (uy << 1)) {
+        if ((ux << 1) == (uy << 1)) return dfrom(sx << 63);
+        return x;
+    }
+    u64 mx, my;
+    if (ex == 0) {
+        ex = 1;
+        mx = ux & ((1ull << 52) - 1);
+        while (!(mx >> 52)) { mx <<= 1; ex--; }
+    } else {
+        mx = (ux & ((1ull << 52) - 1)) | (1ull << 52);
+    }
+    if (ey == 0) {
+        ey = 1;
+        my = uy & ((1ull << 52) - 1);
+        while (!(my >> 52)) { my <<= 1; ey--; }
+    } else {
+        my = (uy & ((1ull << 52) - 1)) | (1ull << 52);
+    }
+    for (; ex > ey; ex--) {
+        if (mx >= my) {
+            if (mx == my) return dfrom(sx << 63);
+            mx -= my;
+        }
+        mx <<= 1;
+    }
+    if (mx >= my) {
+        if (mx == my) return dfrom(sx << 63);
+        mx -= my;
+    }
+    while (!(mx >> 52)) { mx <<= 1; ex--; }
+    if (ex > 0) mx = (mx - (1ull << 52)) | ((u64)ex << 52);
+    else mx >>= (1 - ex);
+    return dfrom(mx | (sx << 63));
+}
+
+float fmodf(float x, float y) { return (float)fmod((double)x, (double)y); }
+
+/* pow: log and exp in double-double arithmetic (about 100 bits), so the rounded result equals the correctly
+ * rounded value except in astronomically rare cases; glibc's pow is correctly rounded in nearly all cases too. */
+typedef struct { double h, l; } dd;
+
+static dd two_sum(double a, double b) {
+    double s = a + b, bb = s - a;
+    dd r = { s, (a - (s - bb)) + (b - bb) };
+    return r;
+}
+static dd quick_two_sum(double a, double b) {
+    double s = a + b;
+    dd r = { s, b - (s - a) };
+    return r;
+}
+static void split(double a, double *hi, double *lo) { /* Veltkamp split (wasm has no fused multiply-add) */
+    double t = 134217729.0 * a;
+    *hi = t - (t - a);
+    *lo = a - *hi;
+}
+static dd two_prod(double a, double b) {
+    double p = a * b, ah, al, bh, bl;
+    split(a, &ah, &al);
+    split(b, &bh, &bl);
+    dd r = { p, ((ah * bh - p) + ah * bl + al * bh) + al * bl };
+    return r;
+}
+static dd dd_add(dd a, dd b) {
+    dd s = two_sum(a.h, b.h), t = two_sum(a.l, b.l);
+    s.l += t.h;
+    s = quick_two_sum(s.h, s.l);
+    s.l += t.l;
+    return quick_two_sum(s.h, s.l);
+}
+static dd dd_mul(dd a, dd b) {
+    dd p = two_prod(a.h, b.h);
+    p.l += a.h * b.l + a.l * b.h;
+    return quick_two_sum(p.h, p.l);
+}
+static dd dd_div(dd a, dd b) {
+    double q1 = a.h / b.h;
+    dd r = dd_add(a, (dd){ -0.0, 0.0 });
+    dd p = dd_mul((dd){ q1, 0.0 }, b);
+    r = dd_add(r, (dd){ -p.h, -p.l });
+    double q2 = r.h / b.h;
+    p = dd_mul((dd){ q2, 0.0 }, b);
+    r = dd_add(r, (dd){ -p.h, -p.l });
+    double q3 = r.h / b.h;
+    dd q = quick_two_sum(q1, q2);
+    return dd_add(q, (dd){ q3, 0.0 });
+}
+
+static const dd LN2 = { 6.93147180559945286227e-01, 2.31904681384629955842e-17 };
+
+/* ln(x) for finite x > 0, as double-double */
+static dd dd_log(double x) {
+    u64 b = dbits(x);
+    int e = 0;
+    if (((b >> 52) & 0x7ff) == 0) { /* subnormal: scale up */
+        x *= 18014398509481984.0; /* 2^54 */
+        b = dbits(x);
+        e = -54;
+    }
+    e += (int)((b >> 52) & 0x7ff) - 1023;
+    double m = dfrom((b & ((1ull << 52) - 1)) | (1023ull << 52)); /* [1,2) */
+    if (m > 1.4142135623730951) { m *= 0.5; e++; }
+    /* ln m = 2 atanh(z), z = (m-1)/(m+1) */
+    dd num = two_sum(m, -1.0), den = two_sum(m, 1.0);
+    dd z = dd_div(num, den);
+    dd z2 = dd_mul(z, z);
+    dd sum = { 0.0, 0.0 }, term = z;
+    for (int k = 1; k < 80; k += 2) {
+        dd t = dd_div(term, (dd){ (double)k, 0.0 });
+        sum = dd_add(sum, t);
+        term = dd_mul(term, z2);
+        if (__builtin_fabs(term.h) < 1e-36) break;
+    }
+    sum = dd_add(sum, sum);
+    dd el = dd_mul((dd){ (double)e, 0.0 }, LN2);
+    return dd_add(sum, el);
+}
+
+/* exp of a double-double, result as a double (handles overflow/underflow/subnormals by the caller's range) */
+static double dd_exp_to_double(dd a) {
+    double kf = __builtin_rint(a.h / LN2.h);
+    dd r = dd_add(a, dd_mul((dd){ -kf, 0.0 }, LN2));
+    /* reduce further: r / 2^8, then square 8 times */
+    r.h *= 1.0 / 256.0;
+    r.l *= 1.0 / 256.0;
+    dd sum = { 1.0, 0.0 }, term = { 1.0, 0.0 };
+    for (int i = 1; i < 40; i++) {
+        term = dd_mul(term, r);
+        term = dd_div(term, (dd){ (double)i, 0.0 });
+        sum = dd_add(sum, term);
+        if (__builtin_fabs(term.h) < 1e-36) break;
+    }
+    for (int i = 0; i < 8; i++) sum = dd_mul(sum, sum);
+    double v = sum.h + sum.l;
+    int k = (int)kf;
+    /* scale by 2^k in steps so that subnormal results round once */
+    while (k > 1000) { v *= 0x1p1000; k -= 1000; }
+    while (k < -1000) { v *= 0x1p-1000; k += 1000; }
+    return v * dfrom((u64)(k + 1023) << 52);
+}
+
+static int is_int_d(double y) { return __builtin_fabs(y) >= 4503599627370496.0 || y == __builtin_rint(y); }
+static int is_odd_int(double y) {
+    if (__builtin_fabs(y) >= 9007199254740992.0) return 0;
+    double h = y * 0.5;
+    return y == __builtin_rint(y) && h != __builtin_rint(h);
+}
+
+double pow(double x, double y) {
+    const double inf = __builtin_inf();
+    if (y == 0.0) return 1.0;
+    if (x == 1.0) return 1.0;
+    if (x != x || y != y) return x + y;
+    if (__builtin_fabs(y) == inf) {
+        double ax = __builtin_fabs(x);
+        if (ax == 1.0) return 1.0;
+        return ((ax > 1.0) == (y > 0)) ? inf : 0.0;
+    }
+    int xneg = (int)(dbits(x) >> 63);
+    if (x == 0.0) {
+        int odd = is_odd_int(y);
+        if (y < 0) return (xneg && odd) ? -inf : inf;
+        return (xneg && odd) ? -0.0 : 0.0;
+    }
+    if (__builtin_fabs(x) == inf) {
+        int odd = is_odd_int(y);
+        if (y < 0) return (xneg && odd) ? -0.0 : 0.0;
+        return (xneg && odd) ? -inf : inf;
+    }
+    int sign = 0;
+    if (xneg) {
+        if (!is_int_d(y)) return (x - x) / (x - x); /* NaN */
+        sign = is_odd_int(y);
+        x = -x;
+    }
+    dd l = dd_log(x);
+    dd p = dd_mul(l, (dd){ y, 0.0 });
+    double r;
+    if (p.h > 710.0) r = inf;
+    else if (p.h < -746.0) r = 0.0;
+    else r = dd_exp_to_double(p);
+    return sign ? -r : r;
+}
+
+float powf(float x, float y) { return (float)pow((double)x, (double)y); }
+
+/* ------------------------------------------------------------------ entry ---------------------------------- */
+
+extern int __mtn_main(void); /* the generated `main` wrapper (named `__mtn_main` for wasm) */
+
+__attribute__((export_name("_start"))) int _start(void) { return __mtn_main(); }

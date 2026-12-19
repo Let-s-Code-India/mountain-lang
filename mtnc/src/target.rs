@@ -5,17 +5,18 @@
 //! the build's target is spliced into the enclosing item list or statement list, so that its items belong to the
 //! enclosing module and its statements to the enclosing block, with no new scope (§9.14).
 //!
-//! Two rules need the position of a declaration, which is lost after splicing, so they are checked here:
-//! * `import "js"` may only stand directly inside a `#target(wasm)` block (§9.5a);
-//! * item-level `#target` blocks do not nest in each other (§9.2).
+//! One rule needs the position of a declaration, which is lost after splicing, so it is checked here:
+//! * `import "js"` may only stand directly inside a `#target(wasm)` block (§9.5a).
+//! Blocks nest in each other at item and statement level (Document 21 §9.2, §9.14 rule 4; ruling of 2026-12-17).
 
 use crate::ast::*;
 use crate::desugar::{block_children_mut, expr_children_mut, ChildMut};
 use std::collections::BTreeMap;
 
 /// The compilation target of a build (`--target`, Document 21 §9.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Target {
+    #[default]
     Native,
     Wasm,
 }
@@ -43,7 +44,6 @@ struct Ctx {
     target: Target,
     /// directly inside a `#target(wasm)` block (not through `#target(all)` or a nested module)
     in_wasm: bool,
-    in_block: bool,
     errors: Vec<String>,
     /// names bound or declared inside dropped blocks -> the target they exist for ("wasm" / "native"); used to say
     /// "it is defined only under `#target(wasm)`" when such a name is used (Document 21 §9.14 rule 3)
@@ -52,7 +52,7 @@ struct Ctx {
 
 /// Filters the items of one file or module. Returns the items to keep; errors are appended to `errors`.
 pub fn filter_items(items: Vec<Item>, target: Target, errors: &mut Vec<String>, dropped: &mut BTreeMap<String, String>) -> Vec<Item> {
-    let mut cx = Ctx { target, in_wasm: false, in_block: false, errors: Vec::new(), dropped: BTreeMap::new() };
+    let mut cx = Ctx { target, in_wasm: false, errors: Vec::new(), dropped: BTreeMap::new() };
     let out = items_in(items, &mut cx);
     errors.append(&mut cx.errors);
     for (k, v) in cx.dropped {
@@ -134,30 +134,20 @@ fn items_in(items: Vec<Item>, cx: &mut Ctx) -> Vec<Item> {
     for mut it in items {
         if matches!(it.kind, ItemKind::TargetBlock(..)) {
             let ItemKind::TargetBlock(kind, inner) = std::mem::replace(&mut it.kind, ItemKind::TargetBlock(TargetKind::All, Vec::new())) else { unreachable!() };
-            if cx.in_block {
-                cx.errors.push(format!(
-                    "error: `#target` blocks do not nest at module level (Document 21 §9.2); remove the inner block --> {}",
-                    it.span
-                ));
-            }
             if active(kind, cx.target) {
-                let (was_wasm, was_block) = (cx.in_wasm, cx.in_block);
+                let was_wasm = cx.in_wasm;
                 cx.in_wasm = kind == TargetKind::Wasm;
-                cx.in_block = true;
                 out.extend(items_in(inner, cx));
                 cx.in_wasm = was_wasm;
-                cx.in_block = was_block;
             } else {
                 // dropped: still look for the one rule that holds whatever the target is
-                let (was_wasm, was_block) = (cx.in_wasm, cx.in_block);
+                let was_wasm = cx.in_wasm;
                 cx.in_wasm = kind == TargetKind::Wasm;
-                cx.in_block = true;
                 check_dropped(&inner, cx);
                 if let Some(tn) = kind_name(kind) {
                     note_dropped_items(&inner, tn, cx);
                 }
                 cx.in_wasm = was_wasm;
-                cx.in_block = was_block;
             }
             continue;
         }
@@ -179,12 +169,10 @@ fn check_dropped(items: &[Item], cx: &mut Ctx) {
                 cx.in_wasm = was;
             }
             ItemKind::Mod(m) => {
-                let was = (cx.in_wasm, cx.in_block);
+                let was = cx.in_wasm;
                 cx.in_wasm = false;
-                cx.in_block = false;
                 check_dropped(&m.items, cx);
-                cx.in_wasm = was.0;
-                cx.in_block = was.1;
+                cx.in_wasm = was;
             }
             _ => {}
         }
@@ -229,13 +217,11 @@ fn item_bodies(it: &mut Item, cx: &mut Ctx) {
         }
         ItemKind::Mod(m) => {
             // a nested module is a new item list: blocks of the outer file do not make it "inside" one
-            let was = (cx.in_wasm, cx.in_block);
+            let was = cx.in_wasm;
             cx.in_wasm = false;
-            cx.in_block = false;
             let inner = std::mem::take(&mut m.items);
             m.items = items_in(inner, cx);
-            cx.in_wasm = was.0;
-            cx.in_block = was.1;
+            cx.in_wasm = was;
         }
         _ => {}
     }
@@ -261,12 +247,10 @@ fn block(b: &mut Block, cx: &mut Ctx) {
     b.stmts = out;
     for s in b.stmts.iter_mut() {
         if let Stmt::Item(it) = s {
-            let was = (cx.in_wasm, cx.in_block);
+            let was = cx.in_wasm;
             cx.in_wasm = false;
-            cx.in_block = false;
             item_bodies(it, cx);
-            cx.in_wasm = was.0;
-            cx.in_block = was.1;
+            cx.in_wasm = was;
         }
     }
     for c in block_children_mut(b) {

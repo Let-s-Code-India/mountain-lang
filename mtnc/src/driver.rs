@@ -325,7 +325,17 @@ fn check_parsed(mut program: Program, wants_async_leaves: bool, info: &crate::re
     }
 }
 
-fn machine(release: bool) -> Result<TargetMachine, String> {
+const WASM_TRIPLE: &str = "wasm32-unknown-unknown";
+
+fn machine_for(release: bool, target: Target) -> Result<TargetMachine, String> {
+    if target == Target::Wasm {
+        LlvmTarget::initialize_webassembly(&InitializationConfig::default());
+        let triple = inkwell::targets::TargetTriple::create(WASM_TRIPLE);
+        let t = LlvmTarget::from_triple(&triple).map_err(|e| e.to_string())?;
+        return t
+            .create_target_machine(&triple, "generic", "", if release { OptimizationLevel::Aggressive } else { OptimizationLevel::None }, RelocMode::Static, CodeModel::Default)
+            .ok_or_else(|| "could not create an LLVM target machine for wasm32 (this LLVM build has no WebAssembly backend)".to_string());
+    }
     LlvmTarget::initialize_native(&InitializationConfig::default())?;
     let triple = TargetMachine::get_default_triple();
     let target = LlvmTarget::from_triple(&triple).map_err(|e| e.to_string())?;
@@ -355,12 +365,16 @@ fn recheck(program: &Program, what: &str) -> Result<TypeChecker, Vec<String>> {
 /// Front end + desugaring + IR generation, then `f` is given the finished
 /// (verified) module. Everything LLVM-related lives inside this call.
 fn with_module<T>(unit: Unit, opts: &Options, f: impl FnOnce(&inkwell::module::Module, &TargetMachine) -> Result<T, Vec<String>>) -> Result<T, Vec<String>> {
-    // later stages talk about mangled names too (and may name something that exists only under the other target)
-    let info = unit.info.clone();
-    with_module_inner(unit, opts, f).map_err(|es| es.iter().map(|e| info.annotate(e)).collect())
+    with_module_for(unit, opts, Target::Native, f)
 }
 
-fn with_module_inner<T>(unit: Unit, opts: &Options, f: impl FnOnce(&inkwell::module::Module, &TargetMachine) -> Result<T, Vec<String>>) -> Result<T, Vec<String>> {
+fn with_module_for<T>(unit: Unit, opts: &Options, target: Target, f: impl FnOnce(&inkwell::module::Module, &TargetMachine) -> Result<T, Vec<String>>) -> Result<T, Vec<String>> {
+    // later stages talk about mangled names too (and may name something that exists only under the other target)
+    let info = unit.info.clone();
+    with_module_inner(unit, opts, target, f).map_err(|es| es.iter().map(|e| info.annotate(e)).collect())
+}
+
+fn with_module_inner<T>(unit: Unit, opts: &Options, target: Target, f: impl FnOnce(&inkwell::module::Module, &TargetMachine) -> Result<T, Vec<String>>) -> Result<T, Vec<String>> {
     let Checked { mut program, tc } = check_unit(unit)?;
     let mut tc = tc;
     // Lowering passes that rewrite the AST; after each, the program is checked
@@ -373,9 +387,12 @@ fn with_module_inner<T>(unit: Unit, opts: &Options, f: impl FnOnce(&inkwell::mod
         desugar::desugar_try(&mut program, &tc)?;
         tc = recheck(&program, "desugaring `try`/`catch`")?;
     }
-    let tm = machine(opts.release).map_err(|e| vec![e])?;
+    let tm = machine_for(opts.release, target).map_err(|e| vec![e])?;
     let context = Context::create();
     let mut cg = Codegen::new(&context, "mountain", tm.get_target_data(), &tc.expr_types, &tc.impl_choice, opts.clone());
+    // the triple is set before generation: codegen names the entry point after it (`__mtn_main` on wasm32)
+    cg.module.set_triple(&tm.get_triple());
+    cg.module.set_data_layout(&tm.get_target_data().get_data_layout());
     cg.set_by_ref_matches(tc.match_by_ref.clone());
     cg.set_dyn_coercions(tc.dyn_coercions.clone());
     // capture analysis of the final program (the AST was rewritten, so it is recomputed)
@@ -388,7 +405,6 @@ fn with_module_inner<T>(unit: Unit, opts: &Options, f: impl FnOnce(&inkwell::mod
     cbc.check_program(&program);
     cg.set_closure_infos(cbc.closure_info.clone());
     cg.generate(&program)?;
-    cg.module.set_triple(&TargetMachine::get_default_triple());
     cg.module.verify().map_err(|e| vec![format!("internal error: LLVM rejected the generated IR: {}", e.to_string())])?;
     f(&cg.module, &tm)
 }
@@ -405,6 +421,11 @@ pub fn emit_ir(src: &str, opts: &Options) -> Result<String, Vec<String>> {
 
 pub fn emit_ir_unit(unit: Unit, opts: &Options) -> Result<String, Vec<String>> {
     with_module(unit, opts, |m, _| Ok(m.print_to_string().to_string()))
+}
+
+/// The LLVM IR of a build for `target` (`mtnc build --emit-ir --target wasm`, Document 21 §9.1).
+pub fn emit_ir_unit_for(unit: Unit, opts: &Options, target: Target) -> Result<String, Vec<String>> {
+    with_module_for(unit, opts, target, |m, _| Ok(m.print_to_string().to_string()))
 }
 
 /// Compiles `src` to a native executable at `out` (object file + system `cc`).
@@ -443,7 +464,7 @@ pub fn build_executable_unit(unit: Unit, out: &Path, opts: &Options) -> Result<(
         cmd.arg(dir.join("mtn_rt.c")).args(["-O2", "-pthread", "-Wall", "-Wextra", "-Werror"]);
         rt_dir = Some(dir);
     }
-    let status = cmd.arg("-o").arg(out).status();
+    let status = cmd.arg("-o").arg(out).arg("-lm").status(); // libm: float `**` and `%` call `pow`/`fmod`
     if let Some(d) = rt_dir {
         let _ = std::fs::remove_dir_all(d);
     }
@@ -453,4 +474,96 @@ pub fn build_executable_unit(unit: Unit, out: &Path, opts: &Options) -> Result<(
         Ok(s) => Err(vec![format!("linking failed (`cc` exited with {})", s)]),
         Err(e) => Err(vec![format!("could not run the system linker `cc`: {}", e)]),
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// WebAssembly (Document 21 §9.1, §9.4)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The freestanding runtime of the wasm target (the counterpart of `RUNTIME_C`).
+const RUNTIME_WASM_C: &str = include_str!("../runtime/mtn_rt_wasm.c");
+
+/// The first of `names` that runs (`--version`), as the name to execute.
+pub fn find_tool(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find(|n| Command::new(n).arg("--version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false))
+        .map(|s| s.to_string())
+}
+
+pub fn find_clang() -> Option<String> {
+    find_tool(&["clang-18", "clang"])
+}
+
+pub fn find_wasm_ld() -> Option<String> {
+    find_tool(&["wasm-ld-18", "wasm-ld"])
+}
+
+/// The message for a missing tool of the wasm build (Document 21 §9.1).
+pub fn missing_tool_message(what: &str) -> String {
+    match what {
+        "clang" => "`--target wasm` needs `clang` (tried `clang-18` and `clang`) to link the module, and it is not installed; install it with `apt install clang-18 lld-18`".to_string(),
+        "wasm-ld" => "`--target wasm` needs `wasm-ld` (tried `wasm-ld-18` and `wasm-ld`) to link the module, and it is not installed; install it with `apt install clang-18 lld-18`".to_string(),
+        _ => format!("`{}` is needed here and is not installed", what),
+    }
+}
+
+/// Compiles `unit` for wasm32 and writes `<dir>/<name>.wasm`, `<name>.js`, `<name>.d.ts` and `package.json`.
+pub fn build_wasm_unit(unit: Unit, dir: &Path, name: &str, opts: &Options) -> Result<(), Vec<String>> {
+    let clang = find_clang().ok_or_else(|| vec![missing_tool_message("clang")])?;
+    let wasm_ld = find_wasm_ld().ok_or_else(|| vec![missing_tool_message("wasm-ld")])?;
+    std::fs::create_dir_all(dir).map_err(|e| vec![format!("could not create {}: {}", dir.display(), e)])?;
+    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let tmp = std::env::temp_dir().join(format!("mtnc-wasm-{}-{}", std::process::id(), COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+    std::fs::create_dir_all(&tmp).map_err(|e| vec![format!("could not create a temporary directory: {}", e)])?;
+    let result = build_wasm_in(unit, dir, name, opts, &clang, &wasm_ld, &tmp);
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
+}
+
+fn build_wasm_in(unit: Unit, dir: &Path, name: &str, opts: &Options, clang: &str, wasm_ld: &str, tmp: &Path) -> Result<(), Vec<String>> {
+    let obj = tmp.join("program.o");
+    with_module_for(unit, opts, Target::Wasm, |m, tm| {
+        let pipeline = if opts.release { Some("default<O2>") } else if has_coroutines(m) { Some("default<O0>") } else { None };
+        if let Some(p) = pipeline {
+            m.run_passes(p, tm, inkwell::passes::PassBuilderOptions::create()).map_err(|e| vec![format!("internal error: LLVM optimization failed: {}", e.to_string())])?;
+        }
+        tm.write_to_file(m, FileType::Object, &obj).map_err(|e| vec![format!("could not write the object file: {}", e.to_string())])
+    })?;
+    let rt = tmp.join("mtn_rt_wasm.c");
+    std::fs::write(&rt, RUNTIME_WASM_C).map_err(|e| vec![format!("could not write the runtime sources: {}", e)])?;
+    let rt_obj = tmp.join("mtn_rt_wasm.o");
+    // the runtime is compiled by clang (freestanding, no builtins: `memcpy` & co. must not turn into calls to themselves)
+    let cc = Command::new(clang)
+        .args(["--target=wasm32-unknown-unknown", "-c", "-nostdlib", "-ffreestanding", "-fno-builtin", "-O2", "-Wall", "-Wextra", "-Werror"])
+        .arg(&rt)
+        .arg("-o")
+        .arg(&rt_obj)
+        .output();
+    match cc {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => return Err(vec![format!("internal error: compiling the wasm runtime failed (`{}` exited with {}):\n{}", clang, o.status, String::from_utf8_lossy(&o.stderr).trim_end())]),
+        Err(e) => return Err(vec![format!("could not run `{}`: {}", clang, e)]),
+    }
+    let wasm = dir.join(format!("{}.wasm", name));
+    let ld = Command::new(wasm_ld)
+        .arg(&obj)
+        .arg(&rt_obj)
+        .arg("-o")
+        .arg(&wasm)
+        .args(["--no-entry", "--export=_start", "-z", "stack-size=1048576", "--initial-memory=2097152"])
+        .output();
+    match ld {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            let _ = std::fs::remove_file(&wasm);
+            return Err(vec![format!("linking the wasm module failed (`{}` exited with {}):\n{}", wasm_ld, o.status, String::from_utf8_lossy(&o.stderr).trim_end())]);
+        }
+        Err(e) => return Err(vec![format!("could not run `{}`: {}", wasm_ld, e)]),
+    }
+    let w = |file: String, text: String| std::fs::write(dir.join(&file), text).map_err(|e| vec![format!("could not write {}: {}", dir.join(&file).display(), e)]);
+    w(format!("{}.js", name), crate::wasmglue::js(name))?;
+    w(format!("{}.d.ts", name), crate::wasmglue::dts(name))?;
+    w("package.json".to_string(), crate::wasmglue::package_json())?;
+    Ok(())
 }
