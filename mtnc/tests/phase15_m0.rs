@@ -173,9 +173,22 @@ fn blocks_work_inside_inline_modules_and_items_keep_their_visibility() {
 }
 
 #[test]
-fn item_level_blocks_do_not_nest() {
-    bad("#target(wasm) { #target(wasm) { fn f() {} } }\nfn main() {}\n", "wasm", "do not nest at module level");
-    bad("#target(native) { #target(wasm) { fn f() {} } }\nfn main() {}\n", "native", "do not nest at module level");
+fn item_level_blocks_nest_and_the_outer_one_is_decided_first() {
+    // ruling of 2026-12-17: Document 21 §9.2 and §9.14 rule 4 agree, blocks nest at item level too
+    let wasm_in_wasm = "#target(wasm) { #target(wasm) { fn w() -> i32 { 1 } } }\nfn main() { #target(wasm) { let x = w(); } }\n";
+    both_ok(wasm_in_wasm);
+    // `native` inside `wasm` can never be active: dropped silently on both targets (and not type-checked)
+    let never = "#target(wasm) { #target(native) { fn n() -> i32 { let x: bool = 5; 1 } } }\nfn main() {}\n";
+    both_ok(never);
+    // `all` inside either keeps the outer decision
+    let all_in = "#target(wasm) { #target(all) { fn a() -> i32 { 1 } } }\n#target(native) { #target(all) { fn a() -> i32 { 2 } } }\nfn main() { let x = a(); }\n";
+    both_ok(all_in);
+    // nested inside an inline module, and three levels deep
+    let in_mod = "mod m {\n    #target(all) { #target(wasm) { #target(all) { pub fn p() -> i32 { 1 } } } }\n    #target(native) { pub fn p() -> i32 { 2 } }\n}\nfn main() { let x = m::p(); }\n";
+    both_ok(in_mod);
+    // the dropped block hides its names on the other target
+    let (s, t) = build_native("#target(wasm) { #target(wasm) { fn w() {} } }\nfn g() { w(); }\nfn main() {}\n");
+    assert!(!s && t.contains("unknown function `w`"), "{}", t);
 }
 
 #[test]
@@ -441,4 +454,56 @@ fn import_and_export_rules_ignore_dependencies_but_check_the_root_package() {
 fn the_old_export_gate_is_gone() {
     let (_, t) = check_t("export fn f() {}\nfn main() {}\n", "native");
     assert!(!t.contains("Phase 15"), "{}", t);
+}
+
+// ====================================================================================== M0 follow-up (manager, 2026-12-17)
+
+/// The `error:` lines of a failed `mtnc check` of `src`.
+fn errors_of(src: &str, target: &str) -> Vec<String> {
+    let (success, t) = check_t(src, target);
+    assert!(!success, "expected a failure:\n{}", t);
+    t.lines().filter(|l| l.starts_with("error:")).map(|l| l.to_string()).collect()
+}
+
+#[test]
+fn export_on_a_method_is_one_clear_error() {
+    let msg = "`export` marks a free function only: `m` is a method or handler; write a free function that calls it (Document 21 §9.3)";
+    for src in [
+        "struct S { v: i32 }\nimpl S { export fn m(self) -> i32 { 1 } }\nfn main() {}\n",
+        "struct S { v: i32 }\nimpl S { pub export fn m(self) -> i32 { 1 } }\nfn main() {}\n",
+        "struct S { v: i32 }\ntrait T { fn m(self); }\nimpl T for S { export async fn m(self) {} }\nfn main() {}\n",
+        "trait T { export fn m(self) -> i32; }\nfn main() {}\n",
+        "actor A { export on m() {} }\nfn main() {}\n",
+    ] {
+        for target in ["native", "wasm"] {
+            let e = errors_of(src, target);
+            assert_eq!(e.len(), 1, "{:?} for {}", e, src);
+            assert!(e[0].starts_with(&format!("error: {}", msg)), "{:?}", e);
+        }
+    }
+}
+
+#[test]
+fn one_mistake_gives_exactly_one_error() {
+    let cases: [(&str, &str); 3] = [
+        ("#target(wasm) { import \"foo\" fn now() -> f64; }\nfn main() {}\n", "error: unknown import namespace \"foo\""),
+        ("struct S { #target(wasm) { a: i32 } b: i32 }\nfn main() {}\n", "error: a layout or signature must not depend on the target; write two functions instead"),
+        ("fn main() { let v = #target(wasm) { 1 }; println(v); }\n", "error: `#target` can only surround items or statements"),
+    ];
+    for (src, start) in cases {
+        for target in ["native", "wasm"] {
+            let e = errors_of(src, target);
+            assert_eq!(e.len(), 1, "{:?} for {}", e, src);
+            assert!(e[0].starts_with(start), "{:?}", e);
+            assert!(!e[0].contains("at module level"), "{:?}", e);
+        }
+    }
+}
+
+#[test]
+fn a_parse_error_inside_an_item_does_not_hide_the_next_item() {
+    // the recovery skips to the end of the broken item and goes on: a second, independent mistake is still found
+    let src = "struct S { #target(wasm) { a: i32 } b: i32 }\nfn ok() {}\nfn main() { let v = #target(wasm) { 1 }; }\n";
+    let e = errors_of(src, "native");
+    assert_eq!(e.len(), 2, "{:?}", e);
 }
