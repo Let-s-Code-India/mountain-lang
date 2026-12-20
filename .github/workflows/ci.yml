@@ -32,10 +32,15 @@ jobs:
       - name: Install LLVM 18 development packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y llvm-18-dev libpolly-18-dev libzstd-dev zlib1g-dev libffi-dev valgrind
+          sudo apt-get install -y llvm-18-dev libpolly-18-dev libzstd-dev zlib1g-dev libffi-dev valgrind clang-18 lld-18
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Node.js 20 (Phase 15, the wasm tests run modules with Node)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
 
       - name: Build
         run: cargo build --verbose
@@ -43,6 +48,9 @@ jobs:
       - name: Run test suite
         # --no-fail-fast: one failing test binary must not hide the results
         # of the remaining ones (every phase gets full results in one run).
+        # Phase 15 - MTN_REQUIRE_WASM=1 turns "wasm tool missing" from a silent skip into a failure.
+        env:
+          MTN_REQUIRE_WASM: "1"
         run: cargo test --verbose --no-fail-fast
 
       - name: Memory examples under valgrind (no leaks, no invalid memory access)
@@ -89,5 +97,19 @@ jobs:
           echo "actual:   $actual"
           if [ "$actual" != "$expected" ]; then
             echo "::error::trading_app printed unexpected output"
+            exit 1
+          fi
+
+      - name: Smoke test — mtnc run examples/hello.mtn --target wasm (Phase 15; output must match)
+        run: |
+          echo "clang:   $( (clang-18 --version || clang --version) | head -1 )"
+          echo "wasm-ld: $( (wasm-ld-18 --version || wasm-ld --version) | head -1 )"
+          echo "node:    $(node --version)"
+          actual="$(cargo run --quiet -- run examples/hello.mtn --target wasm)"
+          expected="Hello, Mountain!"
+          echo "expected: $expected"
+          echo "actual:   $actual"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::hello.mtn printed unexpected output on the wasm target"
             exit 1
           fi
