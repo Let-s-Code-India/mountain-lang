@@ -79,7 +79,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         f.add_attribute(AttributeLoc::Function, self.context.create_enum_attribute(kind, 0));
         let ptrt = self.context.ptr_type(AddressSpace::default());
         let i32t = self.int_ty(32);
-        let i64t = self.int_ty(64);
+        let i64t = self.int_ty(self.ptr_bits()); // llvm.coro.size and the frame allocation use the pointer-width integer
         let promise = {
             let lt = self.llty(item)?;
             self.alloca(lt, "promise")?
@@ -277,7 +277,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             return Ok(());
         }
         self.emit_frames_from(0)?;
-        self.builder.build_return(Some(&v))?;
+        self.abi_return(v)?;
         Ok(())
     }
 

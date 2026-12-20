@@ -38,7 +38,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         for t in ptys {
             ps.push(self.llty(t)?.into());
         }
-        Ok(if is_unit_like(ret) { self.context.void_type().fn_type(&ps, false) } else { self.llty(ret)?.fn_type(&ps, false) })
+        let ret_lt = if is_unit_like(ret) { None } else { Some(self.llty(ret)?) };
+        Ok(self.abi_fn_type(ret_lt, &ps))
     }
 
     fn make_fn_value(&mut self, code: PointerValue<'ctx>, env: PointerValue<'ctx>) -> R<V<'ctx>> {
@@ -200,7 +201,16 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.alloca_bb = Some(alloca_bb);
         let body_bb = self.context.append_basic_block(f, "body");
         self.position(body_bb);
-        let env = f.get_nth_param(0).unwrap().into_pointer_value();
+        self.cur_sret = None;
+        let mut base = 0u32;
+        if !is_unit_like(&pc.ret) {
+            let rlt = self.llty(&pc.ret)?;
+            if self.is_big(rlt) {
+                self.cur_sret = Some(f.get_nth_param(0).unwrap().into_pointer_value());
+                base = 1;
+            }
+        }
+        let env = f.get_nth_param(base).unwrap().into_pointer_value();
         if pc.once {
             let fl = self.builder.build_struct_gep(pc.env_ty, env, 1, "called")?;
             let i64t = self.int_ty(64);
@@ -223,7 +233,13 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             self.locals[0].insert(name.clone(), (slot, ty.clone()));
         }
         for (i, ((pat, _), pty)) in c.params.iter().zip(pc.ptys.iter()).enumerate() {
-            let pv = f.get_nth_param(1 + i as u32).unwrap();
+            let pv = f.get_nth_param(base + 1 + i as u32).unwrap();
+            let plt = self.llty(pty)?;
+            if let (Pattern::Ident(n) | Pattern::Mut(n), true) = (pat, self.is_big(plt)) {
+                self.declare_local_at(n, pty, pv.into_pointer_value()); // the caller's private copy
+                continue;
+            }
+            let pv = self.abi_param_value(pv, plt)?;
             match pat {
                 Pattern::Ident(n) | Pattern::Mut(n) => {
                     let slot = self.declare_local(n, pty)?;
@@ -262,11 +278,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.builder.build_return(None)?;
             } else {
                 self.emit_frames_from(0)?;
-                self.builder.build_return(Some(&v))?;
+                self.abi_return(v)?;
             }
         }
         self.alloca_builder.position_at_end(alloca_bb);
         self.alloca_builder.build_unconditional_branch(body_bb)?;
+        self.cur_sret = None;
         self.cur_fn = None;
         self.cur_self = None;
         self.cur_key = String::new();
@@ -324,15 +341,17 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             vals.push(self.expr_as(&a.value, t)?.into());
         }
         let fty = self.fn_llty(&ptys, &ret)?;
+        let ret_lt = if is_unit_like(&ret) { None } else { Some(self.llty(&ret)?) };
+        let (vals, sret) = self.abi_args(&vals, ret_lt)?;
         let call = self.builder.build_indirect_call(fty, code, &vals, "")?;
         if ret == Ty::Never {
             self.builder.build_unreachable()?;
             self.terminate();
             return Ok(self.unit());
         }
-        match call.try_as_basic_value() {
-            ValueKind::Basic(v) => Ok(v),
-            ValueKind::Instruction(_) => Ok(self.unit()),
+        match self.abi_result(call, sret, ret_lt)? {
+            Some(v) => Ok(v),
+            None => Ok(self.unit()),
         }
     }
 
@@ -392,8 +411,15 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let entry = self.context.append_basic_block(t, "entry");
         self.builder.position_at_end(entry);
         let mut args: Vec<BasicMetadataValueEnum> = Vec::new();
+        let thunk_ret_lt = if is_unit_like(&ret) { None } else { Some(self.llty(&ret)?) };
+        let thunk_sret = thunk_ret_lt.map(|r| self.is_big(r)).unwrap_or(false);
+        let base = if thunk_sret { 2 } else { 1 };
         for (i, p) in params.iter().enumerate() {
-            let pv = t.get_nth_param(1 + i as u32).unwrap();
+            let pv = t.get_nth_param(base + i as u32).unwrap();
+            let pv: BasicValueEnum = match self.llty(&p.ty) {
+                Ok(lt) if p.mode == PMode::Value && self.is_big(lt) => self.builder.build_load(lt, pv.into_pointer_value(), "bigparam")?,
+                _ => pv,
+            };
             if matches!(p.ty, Ty::Array(_)) && p.mode == PMode::Ref(false) {
                 // `&[T]` slice view -> the opaque pointer to a `{ ptr, len, cap }` handle the function expects
                 let sv = pv.into_struct_value();
@@ -410,13 +436,20 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 args.push(pv.into());
             }
         }
+        let (args, sret) = self.abi_args(&args, thunk_ret_lt)?;
         let call = self.builder.build_call(val, &args, "")?;
         if ret == Ty::Never {
             self.builder.build_unreachable()?;
         } else {
-            match call.try_as_basic_value() {
-                ValueKind::Basic(v) if !is_unit_like(&ret) => {
-                    self.builder.build_return(Some(&v))?;
+            match self.abi_result(call, sret, thunk_ret_lt)? {
+                Some(v) if !is_unit_like(&ret) => {
+                    if thunk_sret {
+                        let out = t.get_nth_param(0).unwrap().into_pointer_value();
+                        self.builder.build_store(out, v)?;
+                        self.builder.build_return(None)?;
+                    } else {
+                        self.builder.build_return(Some(&v))?;
+                    }
                 }
                 _ => {
                     self.builder.build_return(None)?;

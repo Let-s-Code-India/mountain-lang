@@ -437,14 +437,26 @@ fn main_returning_err_exits_with_1() {
 }
 
 #[test]
-fn deep_recursion_is_a_trap_reported_as_a_panic() {
+fn deep_recursion_is_a_stack_overflow_panic_in_debug_and_release() {
     if !wasm_ready() {
         return;
     }
-    let r = wasm_only("fn f(n: u64) -> u64 { if n == 0 { 0 } else { 1 + f(n - 1) } }\nfn main() { println(f(100000000)); }");
-    assert_eq!(r.code, 101, "{}", String::from_utf8_lossy(&r.err));
-    assert!(String::from_utf8_lossy(&r.err).starts_with("thread 'main' panicked: "), "{}", String::from_utf8_lossy(&r.err));
-    // a moderately deep recursion is fine
+    // `n - f(n - 1)` cannot be turned into a loop by the optimizer; 100 million frames is far beyond any limit
+    let src = "fn f(n: u64) -> u64 { if n == 0 { 0 } else { n - f(n - 1) } }\nfn main() { println(f(100000000)); }";
+    let d = common::TempDir::new("p15m1so");
+    let f = src_file(&d.path, "t.mtn", src);
+    for release in [false, true] {
+        let mut c = mtnc();
+        c.arg("run").arg(&f).args(["--target", "wasm"]);
+        if release {
+            c.arg("--release");
+        }
+        let r = run_of(c.output().unwrap());
+        assert_eq!(r.code, 101, "release={}: {}", release, String::from_utf8_lossy(&r.err));
+        assert_eq!(String::from_utf8_lossy(&r.err), "thread 'main' panicked: stack overflow\n", "release={}", release);
+        assert!(r.out.is_empty());
+    }
+    // a moderately deep recursion is fine (the limit is the JavaScript engine's own stack, Document 21 §9.8)
     let r = wasm_only("fn f(n: u64) -> u64 { if n == 0 { 0 } else { 1 + f(n - 1) } }\nfn main() { println(f(1000)); }");
     assert_eq!(String::from_utf8_lossy(&r.out), "1000\n");
 }
@@ -476,6 +488,33 @@ fn main() {
 // the examples
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Programs that need the M6 runtime (tasks, channels, locks, actors, async) or OS threads; they join the
+/// equality set at M6 (or never, for `spawnOS`: Phase 22).
+const NEEDS_M6: &[&str] = &["memory/drop_tasks.mtn", "memory/dyn_arc_send_sync.mtn", "memory/dyn_send_box.mtn", "packages/concurrent_pipeline"];
+
+/// Runs every unit on both targets (4 at a time) and returns the descriptions of the ones that differ.
+fn differing_units(units: &[PathBuf]) -> Vec<String> {
+    let failures = std::sync::Mutex::new(Vec::<String>::new());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if i >= units.len() {
+                    break;
+                }
+                let f = &units[i];
+                let n = run_file(f, false);
+                let w = run_file(f, true);
+                if n != w {
+                    failures.lock().unwrap().push(format!("{}: native exit {} / wasm exit {}\n  wasm stderr: {}", f.display(), n.code, w.code, String::from_utf8_lossy(&w.err)));
+                }
+            });
+        }
+    });
+    failures.into_inner().unwrap()
+}
+
 #[test]
 fn every_loose_example_prints_the_same_on_both_targets() {
     if !wasm_ready() {
@@ -485,26 +524,74 @@ fn every_loose_example_prints_the_same_on_both_targets() {
     let mut files: Vec<PathBuf> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().map(|x| x == "mtn").unwrap_or(false)).collect();
     files.sort();
     assert!(files.len() >= 40, "found {} examples", files.len());
-    let failures = std::sync::Mutex::new(Vec::<String>::new());
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        for _ in 0..4 {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if i >= files.len() {
-                    break;
-                }
-                let f = &files[i];
-                let n = run_file(f, false);
-                let w = run_file(f, true);
-                if n != w {
-                    failures.lock().unwrap().push(format!("{}: native exit {} / wasm exit {}\n  wasm stderr: {}", f.display(), n.code, w.code, String::from_utf8_lossy(&w.err)));
-                }
-            });
-        }
-    });
-    let f = failures.into_inner().unwrap();
+    let f = differing_units(&files);
     assert!(f.is_empty(), "examples that differ:\n{}", f.join("\n"));
+}
+
+#[test]
+fn the_memory_examples_and_the_packages_print_the_same_on_both_targets() {
+    if !wasm_ready() {
+        return;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let skip = |p: &Path| NEEDS_M6.iter().any(|n| p.ends_with(n));
+    let mut units: Vec<PathBuf> = Vec::new();
+    for e in fs::read_dir(root.join("memory")).unwrap() {
+        let p = e.unwrap().path();
+        if p.extension().map(|x| x == "mtn").unwrap_or(false) && !skip(&p) {
+            units.push(p);
+        }
+    }
+    for e in fs::read_dir(root.join("packages")).unwrap() {
+        let p = e.unwrap().path();
+        // libraries (lib.mtn) have no `main`; their wasm module is M3
+        if p.is_dir() && p.join("main.mtn").is_file() && !skip(&p) {
+            units.push(p);
+        }
+    }
+    units.sort();
+    assert!(units.len() >= 20, "found {} units", units.len());
+    let f = differing_units(&units);
+    assert!(f.is_empty(), "units that differ:\n{}", f.join("\n"));
+}
+
+#[test]
+fn the_concurrency_examples_that_need_no_scheduler_match_too() {
+    if !wasm_ready() {
+        return;
+    }
+    // generators and closures and the single-thread atomics already run on wasm; the rest waits for M6 (or Phase 22)
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/concurrency");
+    let names = ["atomic_ops", "atomic_pointer", "closures_basic", "closures_once", "closures_ownership", "generators_drops", "generators_fibonacci"];
+    let units: Vec<PathBuf> = names.iter().map(|n| root.join(format!("{}.mtn", n))).collect();
+    let f = differing_units(&units);
+    assert!(f.is_empty(), "units that differ:\n{}", f.join("\n"));
+}
+
+#[test]
+fn programs_that_need_the_scheduler_get_one_clear_message_not_a_linker_error() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/concurrency");
+    for (file, needle) in [
+        ("spawn_join_basics.mtn", "uses tasks which the wasm target gets in Phase 15 milestone M6"),
+        ("channel_close.mtn", "uses channels which the wasm target gets in Phase 15 milestone M6"),
+        ("actor_counter.mtn", "uses actors which the wasm target gets in Phase 15 milestone M6"),
+        ("rwlock_readers_writer.mtn", "tasks, locks which the wasm target gets in Phase 15 milestone M6"),
+        ("os_threads.mtn", "`thread::spawnOS` needs OS threads, which the wasm target does not have (planned with `--threads`, Phase 22)"),
+    ] {
+        let d = common::TempDir::new("p15m1gate");
+        let o = mtnc().arg("build").arg(root.join(file)).args(["--target", "wasm", "-o"]).arg(&d.path).output().unwrap();
+        let t = String::from_utf8_lossy(&o.stderr);
+        if !wasm_ready_quiet() {
+            continue; // without clang the build stops earlier with the tool message
+        }
+        assert!(!o.status.success());
+        assert!(t.contains(needle), "{}: {}", file, t);
+        assert!(!t.contains("undefined symbol") && !t.contains("wasm-ld"), "{}: raw linker error: {}", file, t);
+    }
+}
+
+fn wasm_ready_quiet() -> bool {
+    have("node") && ["clang-18", "clang"].iter().any(|c| have(c)) && ["wasm-ld-18", "wasm-ld"].iter().any(|c| have(c))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -542,4 +629,248 @@ fn a_closed_output_pipe_ends_the_program_quietly() {
     drop(child.stdout.take()); // the reader goes away at once
     let o = child.wait_with_output().unwrap();
     assert!(!String::from_utf8_lossy(&o.stderr).contains("EPIPE"), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// F1 (manager, 2026-12-19): every example of every directory must compile for wasm up to a VERIFIED LLVM module
+// (no link, no run), whether or not it can already run there. Catches pointer-width mistakes in the code generator.
+// ---------------------------------------------------------------------------------------------------------------
+
+fn all_example_units() -> Vec<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let mut units = Vec::new();
+    fn walk(dir: &Path, units: &mut Vec<PathBuf>, in_packages: bool) {
+        let mut entries: Vec<PathBuf> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                if in_packages {
+                    units.push(p); // one package = one unit
+                } else {
+                    walk(&p, units, p.file_name().map(|n| n == "packages").unwrap_or(false));
+                }
+            } else if !in_packages && p.extension().map(|x| x == "mtn").unwrap_or(false) {
+                units.push(p);
+            }
+        }
+    }
+    walk(&root, &mut units, false);
+    units
+}
+
+#[test]
+fn every_example_compiles_to_verified_wasm_ir() {
+    let units = all_example_units();
+    assert!(units.len() >= 80, "found only {} example units", units.len());
+    let mut bad = Vec::new();
+    for u in &units {
+        let o = mtnc().arg("build").arg(u).args(["--target", "wasm", "--emit-ir"]).output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr).to_string();
+        if err.contains("internal error") || err.contains("LLVM rejected") {
+            bad.push(format!("{}: {}", u.display(), err.lines().next().unwrap_or("")));
+        }
+    }
+    assert!(bad.is_empty(), "wasm IR is rejected for:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn lockfree_stack_is_rejected_on_wasm_because_its_literal_does_not_fit_a_32_bit_usize() {
+    let f = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/concurrency/lockfree_stack.mtn");
+    let o = mtnc().arg("build").arg(&f).args(["--target", "wasm", "--emit-ir"]).output().unwrap();
+    let t = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success());
+    assert!(t.contains("281474976710655") && t.contains("out of range for `usize`"), "{}", t);
+}
+
+/// Makes a silent skip visible: under `MTN_REQUIRE_WASM=1` (CI) a missing tool fails here by name; otherwise the
+/// versions that were found are printed (shown by `cargo test -- --nocapture`, and by the smoke step of `ci.yml`).
+#[test]
+fn wasm_tools_are_present_when_required() {
+    let version = |names: &[&str]| -> Option<String> {
+        names.iter().find_map(|n| Command::new(n).arg("--version").output().ok().filter(|o| o.status.success()).map(|o| format!("{}: {}", n, String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").trim())))
+    };
+    let found = [("clang", version(&["clang-18", "clang"])), ("wasm-ld", version(&["wasm-ld-18", "wasm-ld"])), ("node", version(&["node"]))];
+    let required = std::env::var("MTN_REQUIRE_WASM").map(|v| v == "1").unwrap_or(false);
+    let missing: Vec<&str> = found.iter().filter(|(_, v)| v.is_none()).map(|(n, _)| *n).collect();
+    if required {
+        assert!(missing.is_empty(), "MTN_REQUIRE_WASM=1 but missing: {}", missing.join(", "));
+    }
+    for (n, v) in &found {
+        eprintln!("{} -> {}", n, v.as_deref().unwrap_or("NOT FOUND"));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// F7 (manager, 2026-12-19): aggregates larger than 1 KiB never exist as LLVM SSA values (they crashed LLVM's
+// instruction selection): they are moved with memmove, passed by pointer and returned through a hidden pointer.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// `structs`: also the part with structs that hold a big array (three such structs alive at once)
+fn big_program(n: usize, structs: bool) -> String {
+    let head = format!(
+        r#"
+struct Big {{ id: i32, data: [i32; {n}], name: String }}
+fn make(seed: i32) -> [i32; {n}] {{ [seed; {n}] }}
+fn sum(a: [i32; {n}]) -> i64 {{
+    let mut t: i64 = 0; let mut i = 0;
+    while i < {n} {{ t += a[i] as i64; i += 1; }}
+    t
+}}
+fn mk(id: i32) -> Big {{ Big {{ id: id, data: make(id), name: String::from("big") }} }}
+fn total(b: Big) -> i64 {{ sum(b.data) + b.id as i64 }}
+fn bump(a: [i32; {n}]) -> [i32; {n}] {{ let mut b = a; b[0] = 100; b }}
+fn main() {{
+    let a = make(3);
+    println(sum(a));
+    let r = bump(make(1));
+    println(r[0]);
+    println(r[{last}]);
+    let b = Box::new(make(4));
+    let c = *b;
+    println(c[{last}]);
+"#,
+        n = n,
+        last = n - 1
+    );
+    let st = r#"
+    let x = mk(2);
+    println(total(x));
+    let arr = [mk(1), mk(5)];
+    println(arr[1].data[7]);
+    println(arr[0].name);
+    let bb = Box::new(mk(6));
+    println(bb.id);
+"#;
+    let tail = r#"
+    let mut k = 0;
+    let mut acc: i64 = 0;
+    while k < 50 { let t = Box::new(make(k)); let u = *t; acc += u[3] as i64; k += 1; }
+    println(acc);
+}
+"#;
+    format!("{}{}{}", head, if structs { st } else { "" }, tail)
+}
+
+fn big_expected(n: usize, structs: bool) -> String {
+    let st = format!("{}\n5\nbig\n6\n", 2 * n + 2);
+    format!("{}\n100\n1\n4\n{}{}\n", 3 * n, if structs { st } else { String::new() }, (0..50).sum::<i32>())
+}
+
+#[test]
+fn big_aggregates_work_on_native_in_debug_and_release() {
+    // 262,144 bytes per array
+    let src = big_program(65536, true);
+    let d = common::TempDir::new("p15m1big");
+    let f = src_file(&d.path, "t.mtn", &src);
+    for release in [false, true] {
+        let mut c = mtnc();
+        c.arg("run").arg(&f);
+        if release {
+            c.arg("--release");
+        }
+        let r = run_of(c.output().unwrap());
+        assert_eq!(r.code, 0, "release={}: {}", release, String::from_utf8_lossy(&r.err));
+        assert_eq!(String::from_utf8_lossy(&r.out), big_expected(65536, true), "release={}", release);
+    }
+}
+
+#[test]
+fn big_aggregates_work_on_wasm() {
+    if !wasm_ready() {
+        return;
+    }
+    // The wasm stack is 1 MiB (Document 21 §9.8) and an unoptimized build keeps every temporary alive at once, so:
+    // release: 131,072-byte arrays (no structs) and 65,536-byte arrays inside structs; debug: 8 KiB arrays.
+    let d = common::TempDir::new("p15m1bigw");
+    let run = |name: &str, n: usize, structs: bool, release: bool| {
+        let f = src_file(&d.path, name, &big_program(n, structs));
+        let mut c = mtnc();
+        c.arg("run").arg(&f).args(["--target", "wasm"]);
+        if release {
+            c.arg("--release");
+        }
+        let r = run_of(c.output().unwrap());
+        assert_eq!(r.code, 0, "{} n={} release={}: {}", name, n, release, String::from_utf8_lossy(&r.err));
+        assert_eq!(String::from_utf8_lossy(&r.out), big_expected(n, structs), "{} n={} release={}", name, n, release);
+    };
+    run("a.mtn", 32768, false, true);
+    run("b.mtn", 16384, true, true);
+    run("c.mtn", 2048, true, false);
+}
+
+#[test]
+fn big_aggregate_boundary_sizes_behave_alike_on_both_targets() {
+    if !wasm_ready() {
+        return;
+    }
+    // just below and just above the 1 KiB threshold: both representations must agree
+    for n in [255usize, 256, 257, 300] {
+        let d = common::TempDir::new("p15m1thr");
+        let f = src_file(&d.path, "t.mtn", &big_program(n, true));
+        let a = run_file(&f, false);
+        let w = run_file(&f, true);
+        assert_eq!(a.code, 0, "{}", String::from_utf8_lossy(&a.err));
+        assert_eq!(String::from_utf8_lossy(&a.out), big_expected(n, true), "n={}", n);
+        assert_eq!(a, w, "n={}", n);
+    }
+}
+
+#[test]
+fn big_aggregates_are_dropped_and_do_not_leak() {
+    // a struct holding a String and a big array: the String's buffer must be freed exactly once
+    let src = r#"
+struct Big { data: [i32; 20000], name: String }
+fn mk(n: i32) -> Big { Big { data: [n; 20000], name: String::from("payload") } }
+fn eat(b: Big) -> i32 { b.data[5] }
+fn main() {
+    let mut i = 0;
+    let mut t = 0;
+    while i < 200 { t += eat(mk(i)); let keep = Box::new(mk(i)); t += keep.data[1]; i += 1; }
+    println(t);
+}
+"#;
+    let d = common::TempDir::new("p15m1bigd");
+    let f = src_file(&d.path, "t.mtn", src);
+    let r = run_file(&f, false);
+    assert_eq!(r.code, 0, "{}", String::from_utf8_lossy(&r.err));
+    assert_eq!(String::from_utf8_lossy(&r.out), "39800\n");
+    if wasm_ready() {
+        let w = run_file(&f, true);
+        assert_eq!(r, w);
+    }
+}
+
+#[test]
+fn small_aggregates_still_travel_as_values() {
+    // the threshold keeps ordinary programs exactly as they were: a 3-field struct is still an SSA aggregate
+    let d = common::TempDir::new("p15m1small");
+    let f = src_file(&d.path, "t.mtn", "struct P { a: i32, b: i32, c: i32 }\nfn mk() -> P { P { a: 1, b: 2, c: 3 } }\nfn main() { let p = mk(); println(p.a + p.b + p.c); }");
+    let o = mtnc().arg("build").arg(&f).arg("--emit-ir").output().unwrap();
+    let ir = String::from_utf8_lossy(&o.stdout);
+    assert!(ir.contains("define { i32, i32, i32 } @mtn_mk()"), "{}", ir);
+    assert!(!ir.contains("llvm.memmove"), "no memmove for small values");
+}
+
+#[test]
+fn overflowing_the_linear_memory_stack_traps_and_never_corrupts() {
+    if !wasm_ready() {
+        return;
+    }
+    // five live 256 KiB arrays cannot fit the 1 MiB stack: the stack is placed first in linear memory (`--stack-first`),
+    // so running out of it is a trap, not silent damage to the program's data
+    let src = r#"
+fn make(s: i32) -> [i32; 65536] { [s; 65536] }
+fn heavy() -> i32 {
+    let a = make(1); let b = make(2); let c = make(3); let d = make(4); let e = make(5);
+    a[1] + b[2] + c[3] + d[4] + e[5]
+}
+fn main() {
+    println("start");
+    println(heavy());
+}
+"#;
+    let r = wasm_only(src);
+    assert_eq!(r.code, 101, "{}", String::from_utf8_lossy(&r.err));
+    assert_eq!(String::from_utf8_lossy(&r.out), "start\n");
+    assert!(String::from_utf8_lossy(&r.err).starts_with("thread 'main' panicked: "), "{}", String::from_utf8_lossy(&r.err));
 }

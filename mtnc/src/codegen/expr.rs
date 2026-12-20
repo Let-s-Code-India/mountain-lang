@@ -217,7 +217,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 None => return Err(CgErr(format!("`return;` in a function returning `{}`", ret))),
             };
             self.emit_frames_from(0)?;
-            self.builder.build_return(Some(&v))?;
+            self.abi_return(v)?;
         }
         self.terminate();
         Ok(())
@@ -1430,15 +1430,17 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             self.terminate();
             return self.zero_of(&ret);
         }
+        let ret_lt = if is_unit_like(&ret) { None } else { Some(self.llty(&ret)?) };
+        let (vals, sret) = self.abi_args(&vals, ret_lt)?;
         let call = self.builder.build_call(fv, &vals, "")?;
         if ret == Ty::Never {
             self.builder.build_unreachable()?;
             self.terminate();
             return Ok(self.unit());
         }
-        match call.try_as_basic_value() {
-            ValueKind::Basic(v) => Ok(v),
-            ValueKind::Instruction(_) => Ok(self.unit()),
+        match self.abi_result(call, sret, ret_lt)? {
+            Some(v) => Ok(v),
+            None => Ok(self.unit()),
         }
     }
 
@@ -2014,7 +2016,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         if let Ty::RawPtr(..) = ty {
             // raw pointers compare by address (Document 23 §17.13); `Atomic<*mut T>` compares the same way
-            let it = self.int_ty(64);
+            let it = self.usize_ty();
             let (a, b) = (self.builder.build_ptr_to_int(l.into_pointer_value(), it, "pa")?, self.builder.build_ptr_to_int(r.into_pointer_value(), it, "pb")?);
             return self.compare(op, a.into(), b.into(), &Ty::Usize);
         }
@@ -2989,8 +2991,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             let mut ev = self.load(ep, src_err)?;
             if let Some(k) = converter {
                 let fv = self.fns[&k].val;
-                let call = self.builder.build_call(fv, &[ev.into()], "from")?;
-                let ValueKind::Basic(v) = call.try_as_basic_value() else { return Err(CgErr("internal: `from` returned no value".into())) };
+                let tgt_lt = self.llty(tgt_err)?;
+                let (a, sret) = self.abi_args(&[ev.into()], Some(tgt_lt))?;
+                let call = self.builder.build_call(fv, &a, "from")?;
+                let Some(v) = self.abi_result(call, sret, Some(tgt_lt))? else { return Err(CgErr("internal: `from` returned no value".into())) };
                 ev = v;
             }
             let out = self.make_enum(&ret, 1, vec![ev])?;
@@ -3444,7 +3448,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let ty = self.rty(t);
         let lt = self.llty(&ty)?;
         let n = if name == "sizeOf" { self.td.get_abi_size(&lt) } else { self.td.get_abi_alignment(&lt) as u64 };
-        Ok(self.int_ty(64).const_int(n, false).into())
+        Ok(self.usize_ty().const_int(n, false).into())
     }
 
     /// `alloc(size, align)` / `dealloc(ptr, size, align)` lower to the single internal allocation interface.

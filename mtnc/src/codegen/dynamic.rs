@@ -298,16 +298,18 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             });
             call_args.push((*v).into());
         }
-        let ft = if is_unit_like(&ret) { self.context.void_type().fn_type(&lls, false) } else { self.llty(&ret)?.fn_type(&lls, false) };
+        let ret_lt = if is_unit_like(&ret) { None } else { Some(self.llty(&ret)?) };
+        let ft = self.abi_fn_type(ret_lt, &lls);
+        let (call_args, sret) = self.abi_args(&call_args, ret_lt)?;
         let call = self.builder.build_indirect_call(ft, fnp, &call_args, "dyncall")?;
         if ret == Ty::Never {
             self.builder.build_unreachable()?;
             self.terminate();
             return Ok(self.unit());
         }
-        match call.try_as_basic_value() {
-            ValueKind::Basic(v) => Ok(v),
-            ValueKind::Instruction(_) => Ok(self.unit()),
+        match self.abi_result(call, sret, ret_lt)? {
+            Some(v) => Ok(v),
+            None => Ok(self.unit()),
         }
     }
 }

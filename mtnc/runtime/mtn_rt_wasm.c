@@ -78,10 +78,42 @@ usize strlen(const char *s) {
     return n;
 }
 
-/* ------------------------------------------------------------------ allocator (M1: bump) ------------------- */
+/* ------------------------------------------------------------------ allocator (Document 21 §9.8) ------------ */
+/* Mountain's own size-class allocator for the single-threaded wasm module.
+ *
+ *  - Small blocks (size <= 2048 and alignment <= 16) come in 14 size classes:
+ *        16 32 48 64 96 128 192 256 384 512 768 1024 1536 2048 bytes.
+ *    A class is served from 16 KiB *chunks* (16 KiB aligned) that start with a 32-byte header; the blocks of a
+ *    chunk are carved one by one (bump) and returned to the chunk's own free list. Chunks with room are kept on a
+ *    per-class list; a chunk whose blocks are all free goes back to the page allocator.
+ *  - Everything else is a page-granular "large" block (4 KiB pages; alignment up to any power of two): carved out
+ *    of the free page runs (address-ordered list, first fit, neighbours coalesced on free).
+ *  - `memory.grow` is the only source of pages. A request that cannot be met is a panic "out of memory".
+ *  - Every block is 16-byte aligned. `__mtn_dealloc(ptr, size, align)` needs the same `size`/`align` as the
+ *    allocation only to tell small from large; the class of a small block is read from its chunk.
+ *  - `__mtn_live_bytes()` is the number of bytes currently handed out (class size / page-rounded size).
+ */
+#define PAGE 4096u
+#define CHUNK 16384u
+#define NCLASS 14
+static const u16 class_size[NCLASS] = { 16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048 };
+
+typedef struct Run { usize size; struct Run *next; } Run;
+typedef struct Chunk {
+    struct Chunk *next, *prev; /* the per-class list of chunks that still have room */
+    void *free;                /* free list of returned blocks */
+    u32 klass;
+    u32 live;                  /* blocks handed out */
+    u32 bump;                  /* offset of the next never-used block */
+    u32 in_list;
+} Chunk;                       /* 32 bytes on wasm32 (padded below) */
+#define CHUNK_HDR 32u
 
 extern u8 __heap_base[];
-static usize heap_top; /* next free byte */
+static Run *runs;               /* free page runs, ordered by address */
+static Chunk *partial[NCLASS];  /* chunks with room, per class */
+static usize live_bytes;
+static int heap_ready;
 
 static void out_of_memory(void) {
     static const char m[] = "thread 'main' panicked: out of memory\n";
@@ -89,24 +121,153 @@ static void out_of_memory(void) {
     exit(101);
 }
 
-static void *bump(usize size, usize align) {
-    if (align < 16) align = 16;
-    if (heap_top == 0) heap_top = (usize)__heap_base;
-    usize p = (heap_top + align - 1) & ~(align - 1);
-    usize end = p + size;
-    if (end < p) out_of_memory();
-    usize have = (usize)__builtin_wasm_memory_size(0) * 65536u;
-    if (end > have) {
-        usize need = (end - have + 65535u) / 65536u;
-        if (__builtin_wasm_memory_grow(0, need) == (usize)-1) out_of_memory();
+static usize align_up(usize x, usize a) { return (x + a - 1) & ~(a - 1); }
+
+/* returns [addr, addr+bytes) to the free runs, merging with its neighbours */
+static void run_free(usize addr, usize bytes) {
+    Run *prev = 0, *cur = runs;
+    while (cur && (usize)cur < addr) {
+        prev = cur;
+        cur = cur->next;
     }
-    heap_top = end;
-    return (void *)p;
+    Run *r = (Run *)addr;
+    r->size = bytes;
+    r->next = cur;
+    if (cur && addr + bytes == (usize)cur) { /* merge with the next run */
+        r->size += cur->size;
+        r->next = cur->next;
+    }
+    if (prev) {
+        if ((usize)prev + prev->size == addr) { /* merge with the previous run */
+            prev->size += r->size;
+            prev->next = r->next;
+        } else {
+            prev->next = r;
+        }
+    } else {
+        runs = r;
+    }
 }
 
-void *malloc(usize n) { return bump(n ? n : 1, 16); }
-void *aligned_alloc(usize align, usize n) { return bump(n ? n : 1, align); }
-void free(void *p) { (void)p; }
+/* first fit: `bytes` (a multiple of PAGE) at an address aligned to `align` (a power of two >= PAGE) */
+static usize run_alloc(usize bytes, usize align) {
+    Run *prev = 0;
+    for (Run *r = runs; r; prev = r, r = r->next) {
+        usize a = (usize)r, end = a + r->size;
+        usize s = align_up(a, align);
+        if (s < a || s + bytes > end || s + bytes < s) continue;
+        Run *next = r->next;
+        /* unlink r, then put back the head and the tail that are left over */
+        if (prev) prev->next = next; else runs = next;
+        if (s > a) run_free(a, s - a);
+        if (s + bytes < end) run_free(s + bytes, end - (s + bytes));
+        return s;
+    }
+    return 0;
+}
+
+static void heap_init(void) {
+    heap_ready = 1;
+    usize start = align_up((usize)__heap_base, CHUNK);
+    usize end = (usize)__builtin_wasm_memory_size(0) * 65536u;
+    if (start < end) run_free(start, end - start);
+}
+
+static usize pages_alloc(usize bytes, usize align) {
+    if (!heap_ready) heap_init();
+    if (align < PAGE) align = PAGE;
+    usize p = run_alloc(bytes, align);
+    if (p) return p;
+    /* grow: enough for the block plus the worst alignment slack */
+    usize need = bytes + align;
+    if (need < bytes) out_of_memory();
+    usize wasm_pages = (need + 65535u) / 65536u;
+    usize old = (usize)__builtin_wasm_memory_grow(0, wasm_pages);
+    if (old == (usize)-1) out_of_memory();
+    run_free(old * 65536u, wasm_pages * 65536u);
+    p = run_alloc(bytes, align);
+    if (!p) out_of_memory();
+    return p;
+}
+
+static void list_remove(Chunk *c) {
+    if (c->prev) c->prev->next = c->next; else partial[c->klass] = c->next;
+    if (c->next) c->next->prev = c->prev;
+    c->in_list = 0;
+}
+static void list_push(Chunk *c) {
+    c->prev = 0;
+    c->next = partial[c->klass];
+    if (c->next) c->next->prev = c;
+    partial[c->klass] = c;
+    c->in_list = 1;
+}
+
+static int class_of(usize size) {
+    for (int i = 0; i < NCLASS; i++)
+        if (size <= class_size[i]) return i;
+    return -1;
+}
+
+__attribute__((export_name("__mtn_alloc"))) void *__mtn_alloc(usize size, usize align) {
+    if (align < 16) align = 16;
+    if (size == 0) size = 1;
+    if (size <= 2048 && align <= 16) {
+        int k = class_of(size);
+        usize bs = class_size[k];
+        Chunk *c = partial[k];
+        if (!c) {
+            c = (Chunk *)pages_alloc(CHUNK, CHUNK);
+            c->next = c->prev = 0;
+            c->free = 0;
+            c->klass = (u32)k;
+            c->live = 0;
+            c->bump = CHUNK_HDR;
+            list_push(c);
+        }
+        void *blk;
+        if (c->free) {
+            blk = c->free;
+            c->free = *(void **)blk;
+        } else {
+            blk = (u8 *)c + c->bump;
+            c->bump += (u32)bs;
+        }
+        c->live++;
+        if (!c->free && c->bump + bs > CHUNK) list_remove(c); /* full */
+        live_bytes += bs;
+        return blk;
+    }
+    usize bytes = align_up(size, PAGE);
+    if (bytes < size) out_of_memory();
+    void *p = (void *)pages_alloc(bytes, align);
+    live_bytes += bytes;
+    return p;
+}
+
+__attribute__((export_name("__mtn_dealloc"))) void __mtn_dealloc(void *ptr, usize size, usize align) {
+    if (!ptr) return;
+    if (align < 16) align = 16;
+    if (size == 0) size = 1;
+    if (size <= 2048 && align <= 16) {
+        Chunk *c = (Chunk *)((usize)ptr & ~(usize)(CHUNK - 1));
+        *(void **)ptr = c->free;
+        c->free = ptr;
+        live_bytes -= class_size[c->klass];
+        if (--c->live == 0) {
+            if (c->in_list) list_remove(c);
+            run_free((usize)c, CHUNK);
+        } else if (!c->in_list) {
+            list_push(c);
+        }
+        return;
+    }
+    usize bytes = align_up(size, PAGE);
+    live_bytes -= bytes;
+    run_free((usize)ptr, bytes);
+}
+
+__attribute__((export_name("__mtn_live_bytes"))) usize __mtn_live_bytes(void) { return live_bytes; }
 
 /* ------------------------------------------------------------------ dprintf ------------------------------- */
 /* Supports exactly what the generated code uses: literal text, %lld %llu %g %s %.*s. A `%g` that is the last

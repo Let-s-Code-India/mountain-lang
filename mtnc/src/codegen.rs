@@ -189,6 +189,10 @@ pub struct Codegen<'ctx, 'a> {
     block_counter: usize,
     /// Tail-call state of the function being generated (Document 10 §6).
     cur_key: String,
+    /// The hidden result pointer of the function being generated when its result is a big aggregate (`bigagg.rs`).
+    cur_sret: Option<PointerValue<'ctx>>,
+    /// `sret` temporaries that nothing else refers to: a big argument loaded from one is passed on directly.
+    fresh_slots: std::collections::HashSet<usize>,
     tail_calls: std::collections::HashSet<usize>,
     tail_loop: Option<BasicBlock<'ctx>>,
     tail_params: Vec<TailSlot<'ctx>>,
@@ -322,6 +326,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             dead: false,
             block_counter: 0,
             cur_key: String::new(),
+            cur_sret: None,
+            fresh_slots: Default::default(),
             tail_calls: std::collections::HashSet::new(),
             tail_loop: None,
             tail_params: Vec::new(),
@@ -604,6 +610,13 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(p)
     }
 
+    /// A parameter whose caller made a private copy (a big aggregate passed by pointer): the callee uses that
+    /// copy as its local, without copying it again.
+    fn declare_local_at(&mut self, name: &str, ty: &Ty, p: PointerValue<'ctx>) {
+        self.locals.last_mut().unwrap().insert(name.to_string(), (p, ty.clone()));
+        self.register_local_drop(p, ty);
+    }
+
     fn zero_of(&mut self, ty: &Ty) -> R<V<'ctx>> {
         Ok(self.llty(ty)?.const_zero())
     }
@@ -690,12 +703,23 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     /// The ONE internal allocation interface (Phase 11b M6): `__mtn_alloc(size, align) -> ptr`
     /// and `__mtn_dealloc(ptr, size, align)`. Today they sit on the system `malloc`/`aligned_alloc`/`free`;
     /// swapping the allocator later means changing only these two functions.
+    pub(super) fn is_wasm(&self) -> bool {
+        self.module.get_triple().as_str().to_string_lossy().starts_with("wasm32")
+    }
+
     fn alloc_fns(&mut self) -> (FunctionValue<'ctx>, FunctionValue<'ctx>) {
         if let (Some(a), Some(d)) = (self.module.get_function("__mtn_alloc"), self.module.get_function("__mtn_dealloc")) {
             return (a, d);
         }
         let ptr = self.context.ptr_type(AddressSpace::default());
         let iptr = self.int_ty(self.ptr_bits());
+        if self.is_wasm() {
+            // the wasm runtime (`runtime/mtn_rt_wasm.c`) defines the two functions: its own size-class allocator
+            // (Document 21 §9.8); the generated code calls them exactly as on native
+            let fa = self.module.add_function("__mtn_alloc", ptr.fn_type(&[iptr.into(), iptr.into()], false), None);
+            let fd = self.module.add_function("__mtn_dealloc", self.context.void_type().fn_type(&[ptr.into(), iptr.into(), iptr.into()], false), None);
+            return (fa, fd);
+        }
         let malloc = self.get_extern("malloc", Some(ptr.into()), &[iptr.into()], false);
         let aligned = self.get_extern("aligned_alloc", Some(ptr.into()), &[iptr.into(), iptr.into()], false);
         let free = self.get_extern("free", None, &[ptr.into()], false);
@@ -836,6 +860,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         if errors.is_empty() {
             if let Err(e) = self.gen_main_wrapper() {
+                errors.push(e.0);
+            }
+        }
+        if errors.is_empty() {
+            // big aggregates never stay SSA values (bigagg.rs)
+            if let Err(e) = self.lower_big_aggregates() {
                 errors.push(e.0);
             }
         }
@@ -1211,11 +1241,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let ret = f.return_type.as_ref().map(|t| self.rty(t)).unwrap_or(Ty::Unit);
         // `async fn f() -> T` is called as a function returning the future frame (`Future<T>`, a pointer)
         let ret = if f.is_async { Ty::Generic("Future".into(), vec![crate::types::GenericArg::Type(ret)]) } else { ret };
-        let ft = if is_unit_like(&ret) {
-            self.context.void_type().fn_type(&lls, false)
-        } else {
-            self.llty(&ret)?.fn_type(&lls, false)
-        };
+        let ret_lt = if is_unit_like(&ret) { None } else { Some(self.llty(&ret)?) };
+        let ft = self.abi_fn_type(ret_lt, &lls);
         let val = self.module.add_function(&Self::fn_symbol(&w.key), ft, None);
         self.fns.insert(w.key.clone(), FnInfo { val, params, ret, self_kind });
         Ok(())
@@ -1237,6 +1264,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             Some(t) => Some(t.clone()),
             None => crate::types::generator_item(&ret).filter(|_| crate::generator::block_has_yield(body)),
         };
+        let abi_ret = ret.clone();
         let ret = async_item.clone().unwrap_or(ret);
         self.async_item = async_item.clone();
         self.tail_calls = if gen_item.is_some() { Default::default() } else { crate::codegen::tail::tail_calls_of(body, is_unit_like(&ret)) };
@@ -1254,6 +1282,14 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             self.gen_prologue(item)?;
         }
         let mut llidx = 0u32;
+        self.cur_sret = None;
+        if !is_unit_like(&abi_ret) && gen_item.is_none() {
+            let rlt = self.llty(&abi_ret)?;
+            if self.is_big(rlt) {
+                self.cur_sret = Some(val.get_nth_param(0).unwrap().into_pointer_value());
+                llidx = 1;
+            }
+        }
         let mut ref_params: Vec<(usize, String, Ty, PointerValue<'ctx>)> = Vec::new();
         if let Some(kind) = self_kind {
             let sty = w.self_ty.clone().unwrap();
@@ -1268,6 +1304,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 }
                 _ => {
                     let slot = self.declare_local("self", &sty)?;
+                    let slt = self.llty(&sty)?;
+                    let pv = self.abi_param_value(pv, slt)?;
                     self.builder.build_store(slot, pv)?;
                     self.tail_params.push(TailSlot::Slot(slot));
                 }
@@ -1289,9 +1327,17 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     self.tail_params.push(TailSlot::Slot(pv.into_pointer_value())); // replaced by a phi below
                 }
                 PMode::Value => {
-                    let slot = self.declare_local(&p.name, &p.ty)?;
-                    self.builder.build_store(slot, pv)?;
-                    self.tail_params.push(TailSlot::Slot(slot));
+                    let plt = self.llty(&p.ty)?;
+                    if gen_item.is_none() && self.is_big(plt) {
+                        let slot = pv.into_pointer_value(); // the caller's private copy is the local
+                        self.declare_local_at(&p.name, &p.ty, slot);
+                        self.tail_params.push(TailSlot::Slot(slot));
+                    } else {
+                        let slot = self.declare_local(&p.name, &p.ty)?;
+                        let pv = self.abi_param_value(pv, plt)?;
+                        self.builder.build_store(slot, pv)?;
+                        self.tail_params.push(TailSlot::Slot(slot));
+                    }
                 }
                 PMode::Variadic => {
                     let sl = Ty::Ref(false, Box::new(Ty::Array(Box::new(p.ty.clone()))));
@@ -1343,11 +1389,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 self.builder.build_return(None)?;
             } else {
                 self.emit_frames_from(0)?;
-                self.builder.build_return(Some(&v))?;
+                self.abi_return(v)?;
             }
         }
         self.alloca_builder.position_at_end(alloca_bb);
         self.alloca_builder.build_unconditional_branch(body_bb)?;
+        self.cur_sret = None;
         self.cur_fn = None;
         self.cur_self = None;
         self.tail_loop = None;
@@ -1367,7 +1414,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             return Err(CgErr("`fn main` must take no parameters".into()));
         }
         let ft = self.context.i32_type().fn_type(&[], false);
-        let w = self.module.add_function(if self.module.get_triple().as_str().to_string_lossy().starts_with("wasm32") { "__mtn_main" } else { "main" }, ft, None);
+        let w = self.module.add_function(if self.is_wasm() { "__mtn_main" } else { "main" }, ft, None);
         let bb = self.context.append_basic_block(w, "entry");
         self.cur_fn = Some(w);
         self.builder.position_at_end(bb);
@@ -1459,6 +1506,7 @@ pub struct EnumLayoutRef<'ctx> {
     pub variants: Vec<StructType<'ctx>>,
 }
 
+mod bigagg;
 mod closure;
 mod drops;
 mod dynamic;

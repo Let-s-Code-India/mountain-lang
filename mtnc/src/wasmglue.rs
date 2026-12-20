@@ -28,6 +28,8 @@ export interface Instance {
   /** runs `main`; resolves with the exit code (101 after a panic or a trap, 1 for `Err`, 0 otherwise) */
   run(): Promise<number>;
   memory: WebAssembly.Memory;
+  /** bytes the program's allocator currently has handed out (0 after a program that frees everything) */
+  liveBytes(): number;
 }
 
 export function instantiate(imports?: Imports): Promise<Instance>;
@@ -194,7 +196,11 @@ export async function instantiate(imports = {}) {
     return code;
   }
 
-  return { run, memory };
+  function liveBytes() {
+    return ex.__mtn_live_bytes();
+  }
+
+  return { run, memory, liveBytes };
 }
 
 // `node @NAME@.js`: run `main`, flush, exit with the program's exit code (Document 21 §9.4)
