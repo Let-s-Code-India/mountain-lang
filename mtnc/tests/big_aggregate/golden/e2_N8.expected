@@ -1,0 +1,2 @@
+thread 'main' panicked: index out of bounds: the length is 8 but the index is 9
+exit=101

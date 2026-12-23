@@ -245,6 +245,20 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     loc.insert(inst.as_value_ref() as usize, tmp);
                     producers.push(inst);
                 }
+                InstructionOpcode::Select if res_big => {
+                    // select between two big values: select between their two LOCATIONS, copy once at the use.
+                    // The result is marked as aliased because it stands for one of two slots that other values may
+                    // still use, so an `insertvalue` on it must copy first.
+                    let Some(Operand::Value(cond)) = inst.get_operand(0) else { return bad("select") };
+                    let Some(Operand::Value(a)) = inst.get_operand(1) else { return bad("select") };
+                    let Some(Operand::Value(c)) = inst.get_operand(2) else { return bad("select") };
+                    let la = self.big_loc(&b, &eb, &mut loc, a)?;
+                    let lc = self.big_loc(&b, &eb, &mut loc, c)?;
+                    let sel = b.build_select(cond.into_int_value(), la, lc, "bigsel")?;
+                    loc.insert(inst.as_value_ref() as usize, sel.into_pointer_value());
+                    aliased.insert(inst.as_value_ref() as usize);
+                    producers.push(inst);
+                }
                 InstructionOpcode::ExtractValue => {
                     if self.raw_operand_big(inst, 0) {
                         let Some(Operand::Value(agg)) = inst.get_operand(0) else { return bad("extractvalue") };

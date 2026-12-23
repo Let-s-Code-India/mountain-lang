@@ -144,7 +144,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let lt = self.llty(ty)?;
         let p = self.alloca(lt, name)?;
         if self.needs_drop(ty) {
-            self.alloca_builder.build_store(p, lt.const_zero())?;
+            self.zero_slot(p, lt)?;
         }
         Ok(p)
     }

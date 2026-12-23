@@ -36,7 +36,17 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         );
         let r = (|| -> R<()> {
             let fty = self.fn_llty(&[], ret)?;
-            let call = self.builder.build_indirect_call(fty, code, &[env.into()], "")?;
+            // a big result comes back through the hidden leading `sret` pointer: the task's result slot IS that
+            // destination, so nothing is copied
+            let big_ret = *ret != Ty::Never && !is_unit_like(ret) && {
+                let rl = self.llty(ret)?;
+                self.is_big(rl)
+            };
+            let call = if big_ret {
+                self.builder.build_indirect_call(fty, code, &[out.into(), env.into()], "")?
+            } else {
+                self.builder.build_indirect_call(fty, code, &[env.into()], "")?
+            };
             if *ret == Ty::Never {
                 self.builder.build_unreachable()?;
                 return Ok(());

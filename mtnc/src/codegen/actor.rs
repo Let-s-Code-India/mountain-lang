@@ -34,8 +34,15 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.builder.position_at_end(entry);
         let (st, msg) = (fd.get_nth_param(0).unwrap().into_pointer_value(), fd.get_nth_param(1).unwrap().into_pointer_value());
         let r = (|| -> R<()> {
-            let m = self.load(msg, msg_ty)?;
-            self.builder.build_call(dv, &[st.into(), m.into()], "")?;
+            let ml = self.llty(msg_ty)?;
+            if self.is_big(ml) {
+                // a big message travels by pointer (large-aggregate ABI): the dispatch function takes ownership of
+                // the buffer's contents and the runtime only frees the buffer afterwards, so no copy is needed
+                self.builder.build_call(dv, &[st.into(), msg.into()], "")?;
+            } else {
+                let m = self.load(msg, msg_ty)?;
+                self.builder.build_call(dv, &[st.into(), m.into()], "")?;
+            }
             self.builder.build_return(None)?;
             Ok(())
         })();

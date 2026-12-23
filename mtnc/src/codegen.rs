@@ -585,8 +585,27 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     fn alloca(&mut self, ty: BasicTypeEnum<'ctx>, name: &str) -> R<PointerValue<'ctx>> {
         let bb = self.alloca_bb.unwrap();
+        // A helper function (a thunk, a drop glue…) is generated in the middle of another one: its slots must live in
+        // ITS entry block, not in the outer function's. Helpers have no loops, so a plain alloca at the insertion
+        // point is fine there.
+        if let Some(cur) = self.builder.get_insert_block() {
+            if cur.get_parent() != bb.get_parent() {
+                return Ok(self.builder.build_alloca(ty, name)?);
+            }
+        }
         self.alloca_builder.position_at_end(bb);
         Ok(self.alloca_builder.build_alloca(ty, name)?)
+    }
+
+    /// Stores zero into a slot made by `alloca`, right after the slot itself (in whichever function it lives).
+    fn zero_slot(&mut self, p: PointerValue<'ctx>, lt: BasicTypeEnum<'ctx>) -> R<()> {
+        let Some(inst) = p.as_instruction() else { return Err(CgErr("internal: a slot is not an instruction".into())) };
+        match inst.get_next_instruction() {
+            Some(next) => self.alloca_builder.position_before(&next),
+            None => self.alloca_builder.position_at_end(inst.get_parent().unwrap()),
+        }
+        self.alloca_builder.build_store(p, lt.const_zero())?;
+        Ok(())
     }
 
     fn alloca_ty(&mut self, ty: &Ty, name: &str) -> R<PointerValue<'ctx>> {

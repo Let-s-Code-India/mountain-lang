@@ -313,7 +313,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             let lt = self.llty(&b.ty)?;
             let slot = self.alloca(lt, &b.name)?;
             if self.needs_drop(&b.ty) {
-                self.alloca_builder.build_store(slot, lt.const_zero())?;
+                self.zero_slot(slot, lt)?;
                 pending.push((slot, b.ptr, b.ty.clone()));
             }
             self.locals.last_mut().unwrap().insert(b.name.clone(), (slot, b.ty.clone()));
