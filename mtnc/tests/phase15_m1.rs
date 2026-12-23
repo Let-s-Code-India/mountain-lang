@@ -466,7 +466,7 @@ fn heap_use_grows_the_memory() {
     if !wasm_ready() {
         return;
     }
-    // 2 MiB initial memory: 1500 boxes of 16 KiB are 24 MB (the M1 bump allocator never reuses, so memory must grow)
+    // 12 MiB initial memory: 1500 boxes of 16 KiB are 24 MB if nothing were reused; the allocator reuses, so this checks live reuse
     let src = r#"
 fn main() {
     let mut total: u64 = 0;
@@ -779,7 +779,7 @@ fn big_aggregates_work_on_wasm() {
     if !wasm_ready() {
         return;
     }
-    // The wasm stack is 1 MiB (Document 21 §9.8) and an unoptimized build keeps every temporary alive at once, so:
+    // The wasm stack is 10 MiB (Document 21 §9.8, v23) and an unoptimized build keeps every temporary alive at once, so:
     // release: 131,072-byte arrays (no structs) and 65,536-byte arrays inside structs; debug: 8 KiB arrays.
     let d = common::TempDir::new("p15m1bigw");
     let run = |name: &str, n: usize, structs: bool, release: bool| {
@@ -856,13 +856,13 @@ fn overflowing_the_linear_memory_stack_traps_and_never_corrupts() {
     if !wasm_ready() {
         return;
     }
-    // five live 256 KiB arrays cannot fit the 1 MiB stack: the stack is placed first in linear memory (`--stack-first`),
+    // three live 4 MiB arrays cannot fit the 10 MiB stack: the stack is placed first in linear memory (`--stack-first`),
     // so running out of it is a trap, not silent damage to the program's data
     let src = r#"
-fn make(s: i32) -> [i32; 65536] { [s; 65536] }
+fn make(s: i32) -> [i32; 1048576] { [s; 1048576] }
 fn heavy() -> i32 {
-    let a = make(1); let b = make(2); let c = make(3); let d = make(4); let e = make(5);
-    a[1] + b[2] + c[3] + d[4] + e[5]
+    let a = make(1); let b = make(2); let c = make(3);
+    a[1] + b[2] + c[3]
 }
 fn main() {
     println("start");

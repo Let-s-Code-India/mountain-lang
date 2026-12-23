@@ -1,0 +1,8 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+
+async fn use_big(a: Blk, k: i64) -> i64 { await yieldNow(); return a[3] + k; }
+async fn make_big(k: i64) -> Blk { await yieldNow(); return mkblk(k); }
+async fn chain() -> i64 { let b = await make_big(4); return await use_big(b, 10); }
+fn main() { let h = spawn chain(); println(h.join()); let h2 = spawn use_big(mkblk(20), 5); println(h2.join()); }

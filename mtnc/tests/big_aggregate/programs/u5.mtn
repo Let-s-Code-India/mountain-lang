@@ -1,0 +1,9 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+fn dbl(a: Blk) -> Blk { let mut r: Blk = a; let mut i: usize = 0; while i < N { r[i] = r[i] * 2; i += 1; } r }
+fn only_ret() -> Blk { mkblk(3) }
+fn only_arg(a: Blk) -> i64 { a[1] }
+
+fn call(f: fn(Blk) -> i64) -> i64 { f(mkblk(1)) }
+fn main() { println(call(only_arg)); println(call(|a: Blk| a[3])); }

@@ -1,0 +1,10 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+
+actor Store {
+    state total: i64 = 0;
+    on put(a: Blk) { self.total = self.total + a[7]; }
+    on show() { println(self.total); }
+}
+fn main() { let s = Store::spawn(); s.send(put(mkblk(1))); s.send(put(mkblk(2))); s.send(show()); }

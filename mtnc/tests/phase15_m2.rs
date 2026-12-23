@@ -250,7 +250,7 @@ function everythingReturned(x, label) {
   if (live.size !== 0) fail(label + ': model not empty');
   // after everything is freed one block nearly as large as the whole memory must fit without growing
   const before = x.memory.buffer.byteLength;
-  const want = before - 1310720; // the 1 MiB stack, the data and the first pages stay out
+  const want = before - 11534336; // the 10 MiB stack, the data and the first pages stay out (1.1 MiB margin)
   const p = x.__mtn_alloc(want, 16);
   if (x.memory.buffer.byteLength !== before) fail(`${label}: memory grew (${before} -> ${x.memory.buffer.byteLength}); freed memory was not coalesced`);
   x.__mtn_dealloc(p, want, 16);

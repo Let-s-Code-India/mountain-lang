@@ -1,0 +1,11 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+struct W { tag: i64, data: Blk }
+impl W {
+    fn new(t: i64) -> W { W { tag: t, data: mkblk(t) } }
+    fn total(self) -> i64 { self.tag + self.data[1] }
+}
+
+fn call(f: fn(Blk) -> i64) -> i64 { f(mkblk(1)) }
+fn main() { println(call(|a: Blk| a[3])); let k = 5; println(call(|a: Blk| a[3] + 1)); }

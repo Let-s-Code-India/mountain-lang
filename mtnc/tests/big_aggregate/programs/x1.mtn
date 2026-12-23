@@ -1,0 +1,5 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+
+fn main() { let b = mkblk(3); let h = spawn move || { b[5] + 1 }; println(h.join()); let h2 = spawn move || { mkblk(9) }; let r = h2.join(); println(r[2]); }

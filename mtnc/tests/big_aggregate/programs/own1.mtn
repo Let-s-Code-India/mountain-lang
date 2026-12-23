@@ -1,0 +1,31 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+struct W { tag: i64, data: Blk, name: String }
+impl Drop for W { fn drop(borrow mut self) { println(self.tag); } }
+trait Describe { fn describe(borrow self) -> i64; }
+impl Describe for W { fn describe(borrow self) -> i64 { self.tag + self.data[2] } }
+fn mkw(t: i64) -> W { W { tag: t, data: mkblk(t), name: String::from("w") } }
+fn consume(w: W) -> i64 { w.tag * 10 }
+fn main() {
+    let r = Rc::new(mkw(1));
+    let r2 = r.clone();
+    println(r.describe());
+    println(Rc::strongCount(borrow r2));
+    let a = Arc::new(mkw(2));
+    println(a.describe());
+    let b = Box::new(mkw(3));
+    println(b.describe());
+    let d: Box<dyn Describe> = Box::new(mkw(4));
+    println(d.describe());
+    println(consume(mkw(5)));
+    let bx = Box::new(mkblk(6));
+    let inner = *bx;
+    println(inner[3]);
+    let w6 = mkw(7);
+    let moved = w6;
+    println(moved.data[1]);
+    let o: Option<Box<W>> = Some(Box::new(mkw(8)));
+    match o { Some(x) => println(x.describe()), None => println(0) }
+    println(900);
+}

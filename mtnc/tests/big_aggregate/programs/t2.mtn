@@ -1,0 +1,8 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+fn dbl(a: Blk) -> Blk { let mut r: Blk = a; let mut i: usize = 0; while i < N { r[i] = r[i] * 2; i += 1; } r }
+fn first(a: &[i64]) -> i64 { a[0] + a[N - 1] }
+
+fn identity<T>(x: T) -> T { return x; }
+fn main() { let g = identity::<Blk>(mkblk(7)); println(first(borrow g)); let h = identity(mkblk(9)); println(h[1]); }
