@@ -1,0 +1,7 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+
+fn id<T>(x: T) -> T { x }
+fn pair<A, B>(a: A, b: B) -> (A, B) { (a, b) }
+fn main() { let p = pair(mkblk(1), mkblk(2)); println(id(p.0)[1] + id(p.1)[1]); }

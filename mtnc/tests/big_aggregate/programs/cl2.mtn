@@ -1,0 +1,6 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+
+fn compose(f: fn(Blk) -> Blk, g: fn(Blk) -> Blk, x: Blk) -> Blk { g(f(x)) }
+fn main() { let r = compose(|a: Blk| a, |a: Blk| a, mkblk(2)); println(r[1]); }

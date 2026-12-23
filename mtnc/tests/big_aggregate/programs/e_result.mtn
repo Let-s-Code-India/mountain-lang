@@ -1,0 +1,8 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+fn dbl(a: Blk) -> Blk { let mut r: Blk = a; let mut i: usize = 0; while i < N { r[i] = r[i] * 2; i += 1; } r }
+fn mk(ok: bool, k: i64) -> Result<Blk, i32> { if ok { Ok(mkblk(k)) } else { Err(7) } }
+fn use2(k: i64) -> Result<i64, i32> { let b = mk(true, k)?; let c = mk(true, k + 1)?; Ok(b[2] + c[3]) }
+fn bad() -> Result<i64, i32> { let b = mk(false, 1)?; Ok(b[0]) }
+fn main() { match use2(5) { Ok(v) => println(v), Err(e) => println(e) } match bad() { Ok(v) => println(v), Err(e) => println(e) } }

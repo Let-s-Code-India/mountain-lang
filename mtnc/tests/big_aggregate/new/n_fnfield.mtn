@@ -1,0 +1,18 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+struct Op { f: fn(Blk) -> Blk, g: fn(Blk) -> i64, h: fn() -> Blk }
+fn dbl(a: Blk) -> Blk { let mut r: Blk = a; let mut i: usize = 0; while i < N { r[i] = r[i] * 2; i += 1; } r }
+fn pick(a: Blk) -> i64 { a[3] }
+fn fresh() -> Blk { mkblk(6) }
+fn viaGen<T>(f: fn() -> T) -> T { f() }
+fn main() {
+    let o = Op { f: dbl, g: pick, h: fresh };
+    let r = (o.f)(mkblk(1));
+    println(r[2]);
+    println((o.g)(mkblk(2)));
+    let z: Blk = (o.h)();
+    println(z[1]);
+    let w: Blk = viaGen::<Blk>(fresh);
+    println(w[4]);
+}

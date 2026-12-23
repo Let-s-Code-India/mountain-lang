@@ -1,0 +1,10 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+actor Mix {
+    state sum: i64 = 0;
+    on tick(k: i64) { self.sum = self.sum + k; }
+    on big(a: Blk, k: i64) { self.sum = self.sum + a[2] + k; }
+    on show() { println(self.sum); }
+}
+fn main() { let s = Mix::spawn(); s.send(tick(5)); s.send(big(mkblk(1), 10)); s.send(tick(1)); s.send(big(mkblk(7), 0)); s.send(show()); }

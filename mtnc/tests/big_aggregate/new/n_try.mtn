@@ -1,0 +1,15 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+fn main() {
+    let (tx, rx) = channel::<Blk>(2);
+    match tx.trySend(mkblk(1)) { Ok(_) => println(1), Err(e) => println(e[0]) }
+    match tx.trySend(mkblk(2)) { Ok(_) => println(1), Err(e) => println(e[0]) }
+    match tx.trySend(mkblk(3)) { Ok(_) => println(1), Err(e) => println(e[2]) }
+    match rx.tryRecv() { Some(v) => println(v[2]), None => println(0) }
+    match rx.tryRecv() { Some(v) => println(v[3]), None => println(0) }
+    match rx.tryRecv() { Some(v) => println(v[3]), None => println(-1) }
+    let (utx, urx) = channel::<Blk>();
+    utx.send(mkblk(8));
+    match urx.recv() { Some(v) => println(v[1]), None => println(0) }
+}

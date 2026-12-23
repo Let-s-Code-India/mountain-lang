@@ -1,0 +1,44 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+fn dbl(a: Blk) -> Blk { let mut r: Blk = a; let mut i: usize = 0; while i < N { r[i] = r[i] * 2; i += 1; } r }
+fn first(a: &[i64]) -> i64 { a[0] + a[N - 1] }
+
+fn apply(f: fn(Blk) -> Blk, a: Blk) -> Blk { f(a) }
+fn identity<T>(x: T) -> T { return x; }
+
+trait Maker { fn make(borrow self, k: i64) -> Blk; fn eat(borrow self, b: Blk) -> i64; }
+struct M1 { tag: i64 }
+impl Maker for M1 {
+    fn make(borrow self, k: i64) -> Blk { mkblk(k + self.tag) }
+    fn eat(borrow self, b: Blk) -> i64 { b[3] + self.tag }
+}
+fn viaDyn(m: Box<dyn Maker>) -> i64 { let b = m.make(10); m.eat(b) }
+
+fn main() {
+    let a = mkblk(1);
+    println(first(borrow a));
+    let r = apply(dbl, mkblk(5));
+    println(first(borrow r));
+    let g = identity::<Blk>(mkblk(7));
+    println(first(borrow g));
+    let h = identity(mkblk(9));
+    println(h[1]);
+    let cap = mkblk(100);
+    let f = move |k: i64| -> i64 { cap[5] + k };
+    println(f(1));
+    println(f(2));
+    let mk = |k: i64| -> Blk { mkblk(k) };
+    let z = mk(50);
+    println(z[7]);
+    println(viaDyn(Box::new(M1 { tag: 3 })));
+    let m = M1 { tag: 4 };
+    println(m.eat(m.make(1)));
+    // 2-D array
+    let mut grid: [[i32; 64]; 64] = [[0; 64]; 64];
+    let mut y: usize = 0;
+    while y < 64 { let mut x: usize = 0; while x < 64 { grid[y][x] = (y * 64 + x) as i32; x += 1; } y += 1; }
+    println(grid[63][63]);
+    println(grid[10][20]);
+}

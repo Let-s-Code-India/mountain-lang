@@ -1,0 +1,6 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+fn dbl(a: Blk) -> Blk { let mut r: Blk = a; let mut i: usize = 0; while i < N { r[i] = r[i] * 2; i += 1; } r }
+actor Acc { state sum: i64 = 0; on add(a: Blk) { self.sum = self.sum + a[3]; } on addTwo(a: Blk, b: Blk) { self.sum = self.sum + a[1] + b[2]; } on show() { println(self.sum); } }
+fn main() { let s = Acc::spawn(); s.send(add(mkblk(1))); s.send(addTwo(mkblk(2), mkblk(3))); s.send(show()); }

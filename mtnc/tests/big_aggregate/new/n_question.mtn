@@ -1,0 +1,16 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+fn mk(ok: bool, k: i64) -> Option<Blk> { if ok { Some(mkblk(k)) } else { None } }
+fn use1(k: i64) -> Option<i64> { let b = mk(true, k)?; Some(b[2]) }
+fn bad() -> Option<i64> { let b = mk(false, 1)?; Some(b[0]) }
+fn mk2(k: i64) -> Result<Blk, i32> { if k > 0 { Ok(mkblk(k)) } else { Err(9) } }
+fn conv(k: i64) -> Result<i64, i32> { let b = mk2(k)?; Ok(b[3]) }
+fn main() {
+    match use1(4) { Some(v) => println(v), None => println(-1) }
+    match bad() { Some(v) => println(v), None => println(-1) }
+    match conv(2) { Ok(v) => println(v), Err(e) => println(e) }
+    match conv(0) { Ok(v) => println(v), Err(e) => println(e) }
+    let o: Option<Blk> = Some(mkblk(5));
+    match o { Some(v) => println(v[1]), None => println(0) }
+}

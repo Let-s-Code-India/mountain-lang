@@ -1,0 +1,11 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+fn main() {
+    let a = spawn move || { mkblk(1) };
+    let b = spawn move { mkblk(2) };
+    let c = thread::spawnOS(move || { mkblk(3) });
+    let d = thread::spawnOS(move || { mkblk(4) });
+    let ra = a.join(); let rb = b.join(); let rc = c.join(); let rd = d.join();
+    println(ra[2]); println(rb[2]); println(rc[2]); println(rd[2]);
+}

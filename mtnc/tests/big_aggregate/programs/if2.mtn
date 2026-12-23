@@ -1,0 +1,6 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+struct W { tag: i64, data: Blk }
+
+fn main() { let c = true; let w = if c { W { tag: 1, data: mkblk(1) } } else { W { tag: 2, data: mkblk(2) } }; println(w.tag + w.data[3]); }

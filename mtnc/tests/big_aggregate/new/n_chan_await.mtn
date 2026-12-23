@@ -1,0 +1,11 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+async fn prod(tx: Sender<Blk>) -> i64 { await tx.send(mkblk(4)); await tx.send(mkblk(5)); return 0; }
+async fn cons(rx: Receiver<Blk>) -> i64 {
+    let mut t: i64 = 0;
+    match await rx.recv() { Some(v) => { t = t + v[2]; } None => { } }
+    match await rx.recv() { Some(v) => { t = t + v[3]; } None => { } }
+    return t;
+}
+fn main() { let (tx, rx) = channel::<Blk>(1); let p = spawn prod(tx); let c = spawn cons(rx); println(p.join()); println(c.join()); }

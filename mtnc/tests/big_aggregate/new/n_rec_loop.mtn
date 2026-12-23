@@ -1,0 +1,17 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+fn rec(a: Blk, d: i64) -> i64 { if d == 0 { a[2] } else { let mut b: Blk = a; b[2] = b[2] + 1; rec(b, d - 1) } }
+fn main() {
+    println(rec(mkblk(1), 20));
+    let mut acc: Blk = mkblk(0);
+    let mut i: i64 = 0;
+    while i < 5 { acc = mkblk(i); i = i + 1; }
+    println(acc[2]);
+    let v = if i > 3 { mkblk(10) } else { mkblk(20) };
+    println(v[1]);
+    let m = match i { 5 => mkblk(30), _ => mkblk(40) };
+    println(m[1]);
+    let blk = { let t = mkblk(50); t };
+    println(blk[1]);
+}

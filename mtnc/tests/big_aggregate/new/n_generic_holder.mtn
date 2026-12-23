@@ -1,0 +1,16 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+struct Holder<T> { item: T, n: i64 }
+impl<T> Holder<T> { fn new(item: T, n: i64) -> Holder<T> { Holder { item: item, n: n } } fn take(self) -> T { self.item } }
+fn ident<T>(x: T) -> T { x }
+fn main() {
+    let h = Holder::new(mkblk(2), 7);
+    println(h.n);
+    let b = h.take();
+    println(b[3]);
+    let c = ident(mkblk(9));
+    println(c[2]);
+    let arr = [mkblk(1), mkblk(2)];
+    println(arr[0][1] + arr[1][2]);
+}

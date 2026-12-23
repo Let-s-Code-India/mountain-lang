@@ -1,0 +1,17 @@
+const N: usize = 2048;
+type Blk = [i64; N];
+fn mkblk(k: i64) -> Blk { let mut a: Blk = [0; N]; let mut i: usize = 0; while i < N { a[i] = k + (i as i64); i += 1; } a }
+trait Shape { fn make(k: i64) -> Self; fn area(borrow self, b: Blk) -> Blk; fn tag(borrow self) -> i64; }
+struct Sq { s: i64 }
+impl Shape for Sq {
+    fn make(k: i64) -> Sq { Sq { s: k } }
+    fn area(borrow self, b: Blk) -> Blk { let mut r: Blk = b; r[1] = r[1] + self.s; r }
+    fn tag(borrow self) -> i64 { self.s }
+}
+fn viaDyn(s: Box<dyn Shape>) -> i64 { let r = s.area(mkblk(2)); r[1] + s.tag() }
+fn main() {
+    let q: Sq = Sq::make(3);
+    let r = q.area(mkblk(1));
+    println(r[1]);
+    println(viaDyn(Box::new(Sq { s: 5 })));
+}
