@@ -434,16 +434,7 @@ fn build_wasm(input: &Path, cmd: &str, run: bool, out: Option<PathBuf>, opts: &O
                 eprintln!("mtnc run: `{}` is a library (lib.mtn) and has no `fn main`; there is nothing to run", name);
                 return ExitCode::FAILURE;
             }
-            return match driver::check_unit(unit) {
-                Ok(_) => {
-                    eprintln!("mtnc build: library `{}` checked for `--target wasm`; the module of a library (its `export` items) is built from milestone M3 of Phase 15 on", name);
-                    ExitCode::FAILURE
-                }
-                Err(errs) => {
-                    print_errs(errs);
-                    ExitCode::FAILURE
-                }
-            };
+            // a library is built like a program without `main`: its `export` items are the module's exports
         }
         let dir = input.join("target").join("wasm").join(&name);
         (unit, name, dir, None)

@@ -369,12 +369,17 @@ fn with_module<T>(unit: Unit, opts: &Options, f: impl FnOnce(&inkwell::module::M
 }
 
 fn with_module_for<T>(unit: Unit, opts: &Options, target: Target, f: impl FnOnce(&inkwell::module::Module, &TargetMachine) -> Result<T, Vec<String>>) -> Result<T, Vec<String>> {
+    with_module_iface(unit, opts, target, |m, tm, _| f(m, tm))
+}
+
+/// Like `with_module_for`; `f` also gets the exports of the module (what the wasm glue needs).
+fn with_module_iface<T>(unit: Unit, opts: &Options, target: Target, f: impl FnOnce(&inkwell::module::Module, &TargetMachine, &crate::codegen::WasmInterface) -> Result<T, Vec<String>>) -> Result<T, Vec<String>> {
     // later stages talk about mangled names too (and may name something that exists only under the other target)
     let info = unit.info.clone();
     with_module_inner(unit, opts, target, f).map_err(|es| es.iter().map(|e| info.annotate(e)).collect())
 }
 
-fn with_module_inner<T>(unit: Unit, opts: &Options, target: Target, f: impl FnOnce(&inkwell::module::Module, &TargetMachine) -> Result<T, Vec<String>>) -> Result<T, Vec<String>> {
+fn with_module_inner<T>(unit: Unit, opts: &Options, target: Target, f: impl FnOnce(&inkwell::module::Module, &TargetMachine, &crate::codegen::WasmInterface) -> Result<T, Vec<String>>) -> Result<T, Vec<String>> {
     let Checked { mut program, tc } = check_unit(unit)?;
     let mut tc = tc;
     // Lowering passes that rewrite the AST; after each, the program is checked
@@ -406,7 +411,8 @@ fn with_module_inner<T>(unit: Unit, opts: &Options, target: Target, f: impl FnOn
     cg.set_closure_infos(cbc.closure_info.clone());
     cg.generate(&program)?;
     cg.module.verify().map_err(|e| vec![format!("internal error: LLVM rejected the generated IR: {}", e.to_string())])?;
-    f(&cg.module, &tm)
+    let iface = cg.wasm_interface();
+    f(&cg.module, &tm, &iface)
 }
 
 fn has_coroutines(m: &inkwell::module::Module) -> bool {
@@ -567,7 +573,7 @@ fn wasm_runtime_gate(m: &inkwell::module::Module) -> Option<String> {
 
 fn build_wasm_in(unit: Unit, dir: &Path, name: &str, opts: &Options, clang: &str, wasm_ld: &str, tmp: &Path) -> Result<(), Vec<String>> {
     let obj = tmp.join("program.o");
-    with_module_for(unit, opts, Target::Wasm, |m, tm| {
+    let iface = with_module_iface(unit, opts, Target::Wasm, |m, tm, iface| {
         if let Some(msg) = wasm_runtime_gate(m) {
             return Err(vec![msg]);
         }
@@ -575,7 +581,8 @@ fn build_wasm_in(unit: Unit, dir: &Path, name: &str, opts: &Options, clang: &str
         if let Some(p) = pipeline {
             m.run_passes(p, tm, inkwell::passes::PassBuilderOptions::create()).map_err(|e| vec![format!("internal error: LLVM optimization failed: {}", e.to_string())])?;
         }
-        tm.write_to_file(m, FileType::Object, &obj).map_err(|e| vec![format!("could not write the object file: {}", e.to_string())])
+        tm.write_to_file(m, FileType::Object, &obj).map_err(|e| vec![format!("could not write the object file: {}", e.to_string())])?;
+        Ok(iface.clone())
     })?;
     let rt = tmp.join("mtn_rt_wasm.c");
     std::fs::write(&rt, RUNTIME_WASM_C).map_err(|e| vec![format!("could not write the runtime sources: {}", e)])?;
@@ -609,8 +616,8 @@ fn build_wasm_in(unit: Unit, dir: &Path, name: &str, opts: &Options, clang: &str
         Err(e) => return Err(vec![format!("could not run `{}`: {}", wasm_ld, e)]),
     }
     let w = |file: String, text: String| std::fs::write(dir.join(&file), text).map_err(|e| vec![format!("could not write {}: {}", dir.join(&file).display(), e)]);
-    w(format!("{}.js", name), crate::wasmglue::js(name))?;
-    w(format!("{}.d.ts", name), crate::wasmglue::dts(name))?;
+    w(format!("{}.js", name), crate::wasmglue::js(name, &iface))?;
+    w(format!("{}.d.ts", name), crate::wasmglue::dts(name, &iface))?;
     w("package.json".to_string(), crate::wasmglue::package_json())?;
     Ok(())
 }

@@ -111,6 +111,8 @@ struct FnWork<'a> {
     key: String,
     decl: &'a FnDecl,
     self_ty: Option<Ty>,
+    /// an `export fn` of the root package: the plain export name
+    export: Option<String>,
 }
 
 struct EnumLayout<'ctx> {
@@ -191,6 +193,11 @@ pub struct Codegen<'ctx, 'a> {
     cur_key: String,
     /// The hidden result pointer of the function being generated when its result is a big aggregate (`bigagg.rs`).
     cur_sret: Option<PointerValue<'ctx>>,
+    /// `(function key, plain name)` of the `export fn`s of the root package (Document 21 §9.3)
+    export_fns: Vec<(String, String)>,
+    export_sigs: Vec<ExportSig>,
+    /// keys of the `async fn`s (exports of those wait for milestone M7)
+    async_fns: std::collections::HashSet<String>,
     /// `sret` temporaries that nothing else refers to: a big argument loaded from one is passed on directly.
     fresh_slots: std::collections::HashSet<usize>,
     tail_calls: std::collections::HashSet<usize>,
@@ -327,6 +334,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             block_counter: 0,
             cur_key: String::new(),
             cur_sret: None,
+            export_fns: Vec::new(),
+            export_sigs: Vec::new(),
+            async_fns: Default::default(),
             fresh_slots: Default::default(),
             tail_calls: std::collections::HashSet::new(),
             tail_loop: None,
@@ -864,6 +874,19 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         if !errors.is_empty() {
             return Err(errors);
         }
+        for w in &work {
+            if w.decl.is_async {
+                self.async_fns.insert(w.key.clone());
+            }
+            if let Some(n) = &w.export {
+                self.export_fns.push((w.key.clone(), n.clone()));
+            }
+        }
+        if self.is_wasm() {
+            self.collect_exports()?;
+        } else {
+            self.export_fns.clear();
+        }
         // Pass 2: bodies.
         for w in &work {
             if let Err(e) = self.gen_fn(w) {
@@ -875,6 +898,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             let owner = pc.owner.clone();
             if let Err(e) = self.gen_closure_body(pc) {
                 errors.push(format!("in a closure inside `{}`: {}", owner, e.0));
+            }
+        }
+        if errors.is_empty() && self.is_wasm() {
+            if let Err(e) = self.gen_exports() {
+                errors.push(e.0);
             }
         }
         if errors.is_empty() {
@@ -904,7 +932,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                         errors.push(format!("function `{}` is defined more than once (items nested in functions share one namespace)", f.name));
                         continue;
                     }
-                    work.push(FnWork { key: f.name.clone(), decl: f, self_ty: None });
+                    let root = match &item.module {
+                        Some(p) => !p.first().map_or(false, |s| s.starts_with('@')),
+                        None => true,
+                    };
+                    let export = if f.is_export && root { Some(crate::resolve::plain_name(&f.name)) } else { None };
+                    work.push(FnWork { key: f.name.clone(), decl: f, self_ty: None, export });
                 }
                 ItemKind::Struct(s) => {
                     if !s.generics.0.is_empty() {
@@ -993,7 +1026,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                         } else {
                             entry.push(key.clone());
                         }
-                        work.push(FnWork { key, decl: f, self_ty: Some(target_ty.clone()) });
+                        work.push(FnWork { key, decl: f, self_ty: Some(target_ty.clone()), export: None });
                     }
                 }
                 ItemKind::Trait(t) => {
@@ -1426,6 +1459,18 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
     /// `Err` becomes exit code 1 (Document 19/24 show Result-returning mains).
     fn gen_main_wrapper(&mut self) -> R<()> {
         let Some(info) = self.fns.get("main") else {
+            if self.is_wasm() && !self.export_sigs.is_empty() {
+                // a library module: no `main`; `_start` of the runtime calls this and gets 0
+                let ft = self.context.i32_type().fn_type(&[], false);
+                let w = self.module.add_function("__mtn_main", ft, None);
+                let bb = self.context.append_basic_block(w, "entry");
+                self.builder.position_at_end(bb);
+                self.builder.build_return(Some(&self.context.i32_type().const_zero()))?;
+                return Ok(());
+            }
+            if self.is_wasm() {
+                return Err(CgErr("no `fn main()` and no `export fn` found: a wasm module needs an entry point or at least one `export` item".into()));
+            }
             return Err(CgErr("no `fn main()` found: a program needs an entry point".into()));
         };
         let (mainf, ret, nparams) = (info.val, info.ret.clone(), info.params.len());
@@ -1526,6 +1571,8 @@ pub struct EnumLayoutRef<'ctx> {
 }
 
 mod bigagg;
+pub mod export;
+pub use export::{ExportSig, WasmInterface};
 mod closure;
 mod drops;
 mod dynamic;
