@@ -10,6 +10,13 @@
 //!    `usize` words the glue allocated for the call) and stores `(ptr, len, cap)` there; the glue decodes the bytes and
 //!    gives the buffer back with `__mtn_dealloc(ptr, cap * size, align)`, exactly as the drop glue would.
 //! Everything else is a clear error naming the milestone that adds it.
+//!
+//! `import "js" fn` (Document 21 §9.5a, §9.12 item 10; milestone M4) is the mirror image: the Mountain function of that
+//! name is a generated wrapper that calls the wasm import `<namespace>.<name>` (`wasm-import-module/-name`), with the
+//! same wasm types as the exports; a `String`/array argument goes out as `(ptr, len)` (the glue copies it out of memory,
+//! the wrapper frees the argument afterwards: Mountain keeps ownership until the call ends), and a `String`/array result
+//! is written by the glue into a fresh `__mtn_alloc` buffer whose `(ptr, len, cap)` words land in the hidden FIRST
+//! parameter `out`; the wrapper takes ownership of that buffer.
 
 use super::*;
 
@@ -21,10 +28,21 @@ pub struct ExportSig {
     pub ret: Ty,
 }
 
+/// One `import "js"` function, as the glue generator needs it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportSig {
+    /// the namespace as written: `"js"` or `"js:console"`
+    pub namespace: String,
+    pub name: String,
+    pub params: Vec<(String, Ty)>,
+    pub ret: Ty,
+}
+
 /// What the glue needs to know about a module.
 #[derive(Clone, Debug, Default)]
 pub struct WasmInterface {
     pub exports: Vec<ExportSig>,
+    pub imports: Vec<ImportSig>,
     /// `true` when the module has `fn main` (a binary package); a library has no `run()`
     pub has_main: bool,
 }
@@ -90,7 +108,7 @@ pub fn elem_size(t: &Ty) -> u64 {
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
     /// The wasm interface of the generated module (valid after `generate`).
     pub fn wasm_interface(&self) -> WasmInterface {
-        WasmInterface { exports: self.export_sigs.clone(), has_main: self.fns.contains_key("main") }
+        WasmInterface { exports: self.export_sigs.clone(), imports: self.import_sigs.clone(), has_main: self.fns.contains_key("main") }
     }
 
     /// Checks every export's types and records its signature (run before any code is generated).
@@ -323,6 +341,253 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         self.alloca_builder.position_at_end(alloca_bb);
         self.alloca_builder.build_unconditional_branch(body_bb)?;
+        self.cur_fn = None;
+        Ok(())
+    }
+
+    /// Checks every import's types and records its signature (before any code is generated).
+    pub(super) fn collect_imports(&mut self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        let list = self.import_fns.clone();
+        for (key, ns, name) in &list {
+            let Some(info) = self.fns.get(key) else { continue };
+            let params: Vec<(String, Ty)> = info.params.iter().map(|p| (p.name.clone(), p.ty.clone())).collect();
+            let ret = info.ret.clone();
+            if self.async_fns.contains(key) {
+                errors.push(format!("`import \"js\" async fn {}`: `async` imports arrive with milestone M7 of Phase 15 (Document 21 §9.13)", name));
+                continue;
+            }
+            let obj = ns.strip_prefix("js:").unwrap_or("");
+            if matches!(obj, "stdout" | "stderr") {
+                errors.push(format!("`import \"{}\"`: the namespace `{}` is reserved for the output callbacks of `instantiate` (Document 21 §9.5); use another name", ns, obj));
+                continue;
+            }
+            let mut ok = true;
+            for (pn, t) in &params {
+                match boundary_kind(t) {
+                    Err(why) => {
+                        ok = false;
+                        errors.push(format!("`import \"{}\" fn {}`: parameter `{}` has the type `{}`, which is not supported yet: {}", ns, name, pn, t, why));
+                    }
+                    Ok(BKind::Unit) => {
+                        ok = false;
+                        errors.push(format!("`import \"{}\" fn {}`: a `()` parameter has no value to pass", ns, name));
+                    }
+                    Ok(_) => {}
+                }
+            }
+            if let Err(why) = boundary_kind(&ret) {
+                ok = false;
+                errors.push(format!("`import \"{}\" fn {}`: the return type `{}` is not supported yet: {}", ns, name, ret, why));
+            }
+            if !ok {
+                continue;
+            }
+            let sig = ImportSig { namespace: ns.clone(), name: name.clone(), params, ret };
+            // two declarations of the same host function (in different modules) must agree on the types
+            if let Some(prev) = self.import_sigs.iter().find(|s| s.namespace == sig.namespace && s.name == sig.name) {
+                let same = prev.ret == sig.ret && prev.params.iter().map(|p| &p.1).eq(sig.params.iter().map(|p| &p.1));
+                if !same {
+                    errors.push(format!("the host function `{}` of `\"{}\"` is declared twice with different types", sig.name, sig.namespace));
+                }
+                continue;
+            }
+            self.import_sigs.push(sig);
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// The body of the Mountain function that stands for an `import "js" fn`.
+    pub(super) fn gen_import_wrapper(&mut self, w: &FnWork<'a>) -> R<()> {
+        let i32t = self.context.i32_type();
+        let i64t = self.context.i64_type();
+        let ut = self.usize_ty();
+        let ptrt = self.context.ptr_type(AddressSpace::default());
+        let (val, params, ret) = {
+            let i = &self.fns[&w.key];
+            (i.val, i.params.clone(), i.ret.clone())
+        };
+        let (ns, plain) = {
+            let (_, ns, plain) = self.import_fns.iter().find(|(k, _, _)| *k == w.key).cloned().ok_or_else(|| CgErr("internal: unknown import".into()))?;
+            (ns, plain)
+        };
+        let rk = boundary_kind(&ret).map_err(CgErr)?;
+        let ret_is_buf = matches!(rk, BKind::Str | BKind::Arr { .. });
+        let mut lls: Vec<BasicMetadataTypeEnum> = Vec::new();
+        if ret_is_buf {
+            lls.push(ptrt.into());
+        }
+        let mut kinds = Vec::new();
+        for p in &params {
+            let k = boundary_kind(&p.ty).map_err(CgErr)?;
+            match &k {
+                BKind::Unit => return Err(CgErr("a `()` parameter has no value to pass".into())),
+                BKind::Bool | BKind::Char | BKind::Int32 { .. } => lls.push(i32t.into()),
+                BKind::Int64 { .. } => lls.push(i64t.into()),
+                BKind::F32 => lls.push(self.context.f32_type().into()),
+                BKind::F64 => lls.push(self.context.f64_type().into()),
+                BKind::Str | BKind::Arr { .. } => {
+                    lls.push(ptrt.into());
+                    lls.push(ut.into());
+                }
+            }
+            kinds.push(k);
+        }
+        let ift = match &rk {
+            BKind::Unit => self.context.void_type().fn_type(&lls, false),
+            BKind::Bool | BKind::Char | BKind::Int32 { .. } => i32t.fn_type(&lls, false),
+            BKind::Int64 { .. } => i64t.fn_type(&lls, false),
+            BKind::F32 => self.context.f32_type().fn_type(&lls, false),
+            BKind::F64 => self.context.f64_type().fn_type(&lls, false),
+            BKind::Str | BKind::Arr { .. } => self.context.void_type().fn_type(&lls, false),
+        };
+        let sym = format!("__mtn_import_{}_{}", ns.replace(':', "_"), plain);
+        let imp = match self.module.get_function(&sym) {
+            Some(f) => f,
+            None => {
+                let f = self.module.add_function(&sym, ift, None);
+                f.add_attribute(AttributeLoc::Function, self.context.create_string_attribute("wasm-import-module", &ns));
+                f.add_attribute(AttributeLoc::Function, self.context.create_string_attribute("wasm-import-name", &plain));
+                f
+            }
+        };
+        // ---- the Mountain-side function
+        self.cur_fn = Some(val);
+        self.cur_key = w.key.clone();
+        self.cur_self = None;
+        let alloca_bb = self.context.append_basic_block(val, "entry");
+        let body_bb = self.context.append_basic_block(val, "body");
+        self.alloca_bb = Some(alloca_bb);
+        self.cur_sret = None;
+        self.dead = false;
+        self.position(body_bb);
+        let mut llidx = 0u32;
+        let rlt = if is_unit_like(&ret) { None } else { Some(self.llty(&ret)?) };
+        if let Some(rlt) = rlt {
+            if self.is_big(rlt) {
+                self.cur_sret = Some(val.get_nth_param(0).unwrap().into_pointer_value());
+                llidx = 1;
+            }
+        }
+        let mut args: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
+        let mut out_slot = None;
+        if ret_is_buf {
+            let at = ut.array_type(3);
+            let slot = self.alloca(at.into(), "out")?;
+            for k in 0..3u64 {
+                let p = unsafe { self.builder.build_in_bounds_gep(ut, slot, &[ut.const_int(k, false)], "o")? };
+                self.builder.build_store(p, ut.const_zero())?;
+            }
+            out_slot = Some(slot);
+            args.push(slot.into());
+        }
+        // (ptr, bytes, align) of the buffers to give back after the call
+        let mut frees: Vec<(BasicValueEnum<'ctx>, IntValue<'ctx>, u64)> = Vec::new();
+        for (i, p) in params.iter().enumerate() {
+            let pv = val.get_nth_param(llidx).unwrap();
+            llidx += 1;
+            let plt = self.llty(&p.ty)?;
+            let v = self.abi_param_value(pv, plt)?;
+            match &kinds[i] {
+                BKind::Bool => args.push(self.builder.build_int_z_extend(v.into_int_value(), i32t, "z")?.into()),
+                BKind::Char => args.push(v.into()),
+                BKind::Int32 { bits, signed } => {
+                    let iv = v.into_int_value();
+                    args.push(if *bits < 32 {
+                        if *signed {
+                            self.builder.build_int_s_extend(iv, i32t, "s")?.into()
+                        } else {
+                            self.builder.build_int_z_extend(iv, i32t, "z")?.into()
+                        }
+                    } else {
+                        iv.into()
+                    });
+                }
+                BKind::Int64 { .. } | BKind::F32 | BKind::F64 => args.push(v.into()),
+                BKind::Str | BKind::Arr { fixed: None, .. } => {
+                    let es = match &kinds[i] {
+                        BKind::Arr { elem, .. } => elem_size(elem),
+                        _ => 1,
+                    };
+                    let h = v.into_struct_value();
+                    let ptr = self.builder.build_extract_value(h, 0, "p")?;
+                    let len = self.builder.build_extract_value(h, 1, "l")?;
+                    let cap = self.builder.build_extract_value(h, 2, "c")?.into_int_value();
+                    args.push(ptr.into());
+                    args.push(len.into());
+                    let bytes = self.builder.build_int_mul(cap, ut.const_int(es, false), "cb")?;
+                    frees.push((ptr, bytes, es));
+                }
+                BKind::Arr { fixed: Some(n), .. } => {
+                    let slot = self.alloca(plt, "fixedarg")?;
+                    self.builder.build_store(slot, v)?;
+                    args.push(slot.into());
+                    args.push(ut.const_int(*n, false).into());
+                }
+                BKind::Unit => unreachable!(),
+            }
+        }
+        let call = self.builder.build_call(imp, &args, "")?;
+        for (ptr, bytes, es) in &frees {
+            self.call_dealloc(ptr.into_pointer_value(), *bytes, ut.const_int(*es, false))?;
+        }
+        let rv = match call.try_as_basic_value() {
+            ValueKind::Basic(v) => Some(v),
+            ValueKind::Instruction(_) => None,
+        };
+        match &rk {
+            BKind::Unit => {
+                self.builder.build_return(None)?;
+            }
+            BKind::Bool => {
+                let b = self.builder.build_int_compare(IntPredicate::NE, rv.unwrap().into_int_value(), i32t.const_zero(), "b")?;
+                self.abi_return(b.into())?;
+            }
+            BKind::Char | BKind::Int64 { .. } | BKind::F32 | BKind::F64 => {
+                self.abi_return(rv.unwrap())?;
+            }
+            BKind::Int32 { bits, .. } => {
+                let v = rv.unwrap().into_int_value();
+                let tt = self.llty(&ret)?.into_int_type();
+                let r: BasicValueEnum<'ctx> = if *bits < 32 { self.builder.build_int_truncate(v, tt, "t")?.into() } else { v.into() };
+                self.abi_return(r)?;
+            }
+            BKind::Str | BKind::Arr { fixed: None, .. } => {
+                let slot = out_slot.unwrap();
+                let ht = self.handle_ty();
+                let mut h = ht.get_undef();
+                for k in 0..3u32 {
+                    let p = unsafe { self.builder.build_in_bounds_gep(ut, slot, &[ut.const_int(k as u64, false)], "o")? };
+                    let lty: BasicTypeEnum<'ctx> = if k == 0 { ptrt.into() } else { ut.into() };
+                    let x = self.builder.build_load(lty, p, "x")?;
+                    h = self.builder.build_insert_value(h, x, k, "h")?.into_struct_value();
+                }
+                self.abi_return(h.into())?;
+            }
+            BKind::Arr { elem, fixed: Some(n) } => {
+                // the glue checked the length; copy the elements into the array value and give the buffer back
+                let slot = out_slot.unwrap();
+                let lt = self.llty(&ret)?;
+                let es = elem_size(elem);
+                let pp = unsafe { self.builder.build_in_bounds_gep(ut, slot, &[ut.const_int(0, false)], "o")? };
+                let ptr = self.builder.build_load(ptrt, pp, "buf")?.into_pointer_value();
+                let tmp = self.alloca(lt, "fixedres")?;
+                if *n > 0 {
+                    let bytes = ut.const_int(n * es, false);
+                    self.builder.build_memcpy(tmp, es as u32, ptr, es as u32, bytes)?;
+                    self.call_dealloc(ptr, bytes, ut.const_int(es, false))?;
+                }
+                let v = self.builder.build_load(lt, tmp, "fixedv")?;
+                self.abi_return(v)?;
+            }
+        }
+        self.alloca_builder.position_at_end(alloca_bb);
+        self.alloca_builder.build_unconditional_branch(body_bb)?;
+        self.cur_sret = None;
         self.cur_fn = None;
         Ok(())
     }

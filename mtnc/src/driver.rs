@@ -605,7 +605,7 @@ fn build_wasm_in(unit: Unit, dir: &Path, name: &str, opts: &Options, clang: &str
         .arg(&rt_obj)
         .arg("-o")
         .arg(&wasm)
-        .args(["--no-entry", "--stack-first", "--export=_start", "-z", "stack-size=10485760", "--initial-memory=12582912"])
+        .args(["--no-entry", "--stack-first", "--export=_start", "--export=__stack_pointer", "-z", "stack-size=10485760", "--initial-memory=12582912"])
         .output();
     match ld {
         Ok(o) if o.status.success() => {}

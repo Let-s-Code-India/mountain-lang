@@ -252,12 +252,12 @@ const fresh = async () => instantiate({ stderr: (t) => { programStderr += t; } }
   try { i.pick([1, 2, 3], 7); } catch (x) { e = x; }
   if (!(e instanceof MountainPanic) || !/index out of bounds: the length is 3 but the index is 7/.test(e.message)) fail('index panic: ' + (e && e.message));
 }
-// 3. a raw trap: out of bounds in the linear stack (2000 frames of 16 KiB are more than the 10 MiB stack)
+// 3. the linear stack runs out (2000 frames of 16 KiB are more than the 10 MiB stack): read as `stack overflow` (register 184)
 {
   const i = await fresh();
   let e = null;
   try { i.bigframe(2000n); } catch (x) { e = x; }
-  if (!(e instanceof MountainTrap) || !/^thread 'main' panicked: memory access out of bounds/.test(e.message)) fail('stack trap: ' + (e && e.name) + ' ' + (e && e.message));
+  if (!(e instanceof MountainTrap) || e.message !== "thread 'main' panicked: stack overflow") fail('stack trap: ' + (e && e.name) + ' ' + (e && e.message));
   let e2 = null;
   try { i.add(1, 1); } catch (x) { e2 = x; }
   if (!e2 || !/unusable after a panic or trap/.test(e2.message)) fail('after a trap');

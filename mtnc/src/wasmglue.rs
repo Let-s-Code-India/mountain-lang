@@ -3,7 +3,7 @@
 //! `mtn_host` imports; marshaling of exports and imports arrives with M3–M7.
 
 use crate::codegen::export::{boundary_kind, elem_size, BKind};
-use crate::codegen::{ExportSig, WasmInterface};
+use crate::codegen::{ExportSig, ImportSig, WasmInterface};
 use crate::types::Ty;
 
 /// `<name>.js`: an ES module that runs in Node >= 20 and in browsers.
@@ -22,7 +22,11 @@ pub fn js(name: &str, iface: &WasmInterface) -> String {
     }
     let ret = format!("{{ {} }}", props.join(", "));
     let main_block = if iface.has_main { MAIN_JS } else { "" };
-    GLUE_JS.replace("@RUN@", run).replace("@EXPORTS@", &exports).replace("@RETURN@", &ret).replace("@MAIN@", main_block).replace("@NAME@", name)
+    let mut imps = String::new();
+    for i in &iface.imports {
+        imps.push_str(&import_js(i));
+    }
+    GLUE_JS.replace("@IMPORTS@", &imps).replace("@RUN@", run).replace("@EXPORTS@", &exports).replace("@RETURN@", &ret).replace("@MAIN@", main_block).replace("@NAME@", name)
 }
 
 /// `<name>.d.ts`.
@@ -32,7 +36,7 @@ pub fn dts(name: &str, iface: &WasmInterface) -> String {
         members.push_str(&export_dts(e));
     }
     let run = if iface.has_main { "  /** runs `main`; resolves with the exit code (101 after a panic or a trap, 1 for `Err`, 0 otherwise) */\n  run(): Promise<number>;\n" } else { "" };
-    GLUE_DTS.replace("@RUN@", run).replace("@EXPORTS@", &members).replace("@NAME@", name)
+    GLUE_DTS.replace("@IMPORTTYPES@", &imports_dts(iface)).replace("@RUN@", run).replace("@EXPORTS@", &members).replace("@NAME@", name)
 }
 
 pub fn package_json() -> String {
@@ -167,6 +171,109 @@ fn export_js(e: &ExportSig) -> String {
     s
 }
 
+/// The JavaScript that registers one `import "js"` function in the import object (Document 21 §9.5a, §9.12 item 10).
+fn import_js(i: &ImportSig) -> String {
+    let label = |what: &str| js_str(&format!("import {}.{}: {}", i.namespace, i.name, what));
+    let mut wparams: Vec<String> = Vec::new();
+    let mut jargs: Vec<String> = Vec::new();
+    let rk = boundary_kind(&i.ret).expect("checked by codegen");
+    let buf_ret = matches!(rk, BKind::Str | BKind::Arr { .. });
+    if buf_ret {
+        wparams.push("out".into());
+    }
+    for (n, (_, t)) in i.params.iter().enumerate() {
+        match boundary_kind(t).expect("checked by codegen") {
+            BKind::Bool => {
+                wparams.push(format!("p{n}"));
+                jargs.push(format!("p{n} !== 0"));
+            }
+            BKind::Char | BKind::F32 | BKind::F64 => {
+                wparams.push(format!("p{n}"));
+                jargs.push(format!("p{n}"));
+            }
+            BKind::Int32 { bits: 32, signed: false } => {
+                wparams.push(format!("p{n}"));
+                jargs.push(format!("p{n} >>> 0"));
+            }
+            BKind::Int32 { .. } => {
+                wparams.push(format!("p{n}"));
+                jargs.push(format!("p{n}"));
+            }
+            BKind::Int64 { signed } => {
+                wparams.push(format!("p{n}"));
+                jargs.push(if signed { format!("p{n}") } else { format!("BigInt.asUintN(64, p{n})") });
+            }
+            BKind::Str => {
+                wparams.push(format!("p{n}, l{n}"));
+                jargs.push(format!("DEC.decode(new Uint8Array(memory.buffer, p{n}, l{n}))"));
+            }
+            BKind::Arr { elem, .. } => {
+                wparams.push(format!("p{n}, l{n}"));
+                // a copy: a view would be detached by `memory.grow` (for example when the import calls an export)
+                jargs.push(format!("copyOut({}, p{n}, l{n})", typed_array(&elem)));
+            }
+            BKind::Unit => {}
+        }
+    }
+    let mut s = String::new();
+    let ns = js_str(&i.namespace);
+    let nm = js_str(&i.name);
+    s.push_str(&format!("  const __f = resolveImport(imports, {ns}, {nm});\n"));
+    s.push_str(&format!("  (importObject[{ns}] ||= {{}})[{nm}] = ({}) => importCall(() => {{\n", wparams.join(", ")));
+    s.push_str(&format!("    const r = __f({});\n", jargs.join(", ")));
+    let lab = label("the result");
+    match &rk {
+        BKind::Unit => s.push_str("    return undefined;\n"),
+        BKind::Bool | BKind::Char | BKind::Int32 { .. } | BKind::Int64 { .. } | BKind::F32 | BKind::F64 => {
+            s.push_str(&format!("    return {}(r, {lab});\n", check_fn(&i.ret)));
+        }
+        BKind::Str => {
+            s.push_str(&format!("    if (typeof r !== \"string\") throw new TypeError({lab} + \" must be a string, got \" + describe(r));\n"));
+            s.push_str("    const b = ENC.encode(r);\n    const ptr = b.length ? alloc(b.length, 1) : 0;\n    if (ptr) u8().set(b, ptr);\n    const w = new Uint32Array(memory.buffer, out, 3);\n    w[0] = ptr; w[1] = b.length; w[2] = b.length;\n");
+        }
+        BKind::Arr { elem, fixed } => {
+            let cls = typed_array(elem);
+            let es = elem_size(elem);
+            s.push_str(&format!("    const a = toTyped({cls}, r, {}, {lab});\n", check_fn(elem)));
+            if let Some(n) = fixed {
+                s.push_str(&format!("    if (a.length !== {n}) throw new RangeError({lab} + \" must have exactly {n} elements, got \" + a.length);\n"));
+            }
+            s.push_str(&format!("    const ptr = a.length ? alloc(a.length * {es}, {es}) : 0;\n    if (ptr) u8().set(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), ptr);\n    const w = new Uint32Array(memory.buffer, out, 3);\n    w[0] = ptr; w[1] = a.length; w[2] = a.length;\n"));
+        }
+    }
+    s.push_str("  });\n");
+    // each import gets its own `__f`: wrap in a block
+    format!("  {{\n{}  }}\n", s)
+}
+
+/// TypeScript type of a value the glue hands to an imported function / accepts back from it
+fn imports_dts(iface: &WasmInterface) -> String {
+    let mut groups: Vec<(String, Vec<&ImportSig>)> = Vec::new();
+    for i in &iface.imports {
+        let key = i.namespace.strip_prefix("js:").unwrap_or("js").to_string();
+        match groups.iter_mut().find(|g| g.0 == key) {
+            Some(g) => g.1.push(i),
+            None => groups.push((key, vec![i])),
+        }
+    }
+    let mut s = String::new();
+    for (key, list) in groups {
+        let k = if key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') { key.clone() } else { js_str(&key) };
+        s.push_str(&format!("  /** host functions of `import \"{}\"`; each is looked up here first, then on `globalThis{}` */\n  {k}?: {{\n", if key == "js" { "js".to_string() } else { format!("js:{key}") }, if key == "js" { String::new() } else { format!(".{key}") }));
+        for i in list {
+            let ps: Vec<String> = i.params.iter().map(|(n, t)| format!("{}: {}", param_name(n), dts_type_arg(t))).collect();
+            s.push_str(&format!("    {}?: ({}) => {};\n", i.name, ps.join(", "), dts_type_in(&i.ret)));
+        }
+        s.push_str("  };\n");
+    }
+    s
+}
+
+/// what an imported JS function receives: arrays arrive as fresh typed arrays
+fn dts_type_arg(t: &Ty) -> String {
+    dts_type_out(t)
+}
+
 trait NameRef {
     fn name_ref(&self) -> String;
 }
@@ -222,7 +329,7 @@ export interface Imports {
   /** called with decoded text instead of writing to the process (Node) or the console (browser) */
   stdout?: (text: string) => void;
   stderr?: (text: string) => void;
-  [namespace: string]: unknown;
+@IMPORTTYPES@  [namespace: string]: unknown;
 }
 
 /** Thrown by an exported function when the Mountain program panicked or called `exit`. The instance is unusable afterwards. */
@@ -426,6 +533,20 @@ async function loadBytes(fs) {
   return new Uint8Array(await r.arrayBuffer());
 }
 
+/** the host function `name` of namespace `ns` (`"js"` or `"js:object"`): `imports.<ns>` first, then `globalThis` (Document 21 §9.12 item 10) */
+function resolveImport(imports, ns, name) {
+  const key = ns === "js" ? "js" : ns.slice(3);
+  const places = ns === "js" ? [imports.js, globalThis] : [imports[key], globalThis[key]];
+  for (const o of places) {
+    if (o !== null && o !== undefined && typeof o[name] === "function") {
+      const f = o[name];
+      return (...a) => f.apply(o, a);
+    }
+  }
+  const where = ns === "js" ? "imports.js or globalThis" : "imports." + key + " or globalThis." + key;
+  throw new Error("the Mountain program imports `" + name + "` (" + JSON.stringify(ns) + ") but no function of that name was found in " + where);
+}
+
 /** Instantiates the module. `imports` may hold `stdout(text)` / `stderr(text)` callbacks. */
 export async function instantiate(imports = {}) {
   const fs = IS_NODE ? await import("node:fs") : null;
@@ -433,6 +554,10 @@ export async function instantiate(imports = {}) {
   let memory = null;
   let captured = null; // the text the program wrote to stderr during an exported call (its panic message)
   const errDec = new TextDecoder("utf-8");
+  const writeErr = (text) => {
+    if (captured !== null) captured += text;
+    put(2, ENC.encode(text));
+  };
   const host = {
     write(fd, ptr, len) {
       const bytes = new Uint8Array(memory.buffer, ptr, len);
@@ -450,10 +575,22 @@ export async function instantiate(imports = {}) {
       put(fd, new TextEncoder().encode(s));
     },
   };
-  const bytes = await loadBytes(fs);
-  const { instance } = await WebAssembly.instantiate(bytes, { mtn_host: host });
+  const importObject = { mtn_host: host };
+@IMPORTS@  const bytes = await loadBytes(fs);
+  const { instance } = await WebAssembly.instantiate(bytes, importObject);
   const ex = instance.exports;
   memory = ex.memory;
+  // `__stack_pointer` is read ONLY to word a trap: the stack is placed first in memory and grows down, so a frame that
+  // does not fit makes the pointer wrap around (unsigned value above its starting value) and the next access traps as
+  // "out of bounds"; any other out-of-bounds trap leaves the pointer in range.
+  const sp = ex.__stack_pointer;
+  const spTop = sp.value >>> 0;
+  const trapText = (e) => {
+    if (e instanceof RangeError) return "stack overflow";
+    const m = String(e.message);
+    if (/out of bounds/.test(m) && (sp.value >>> 0) > spTop) return "stack overflow";
+    return m;
+  };
 
   // After a panic, `exit` or trap the instance is POISONED: the frames that were running never finished (their values
   // are not dropped, the allocator may have been interrupted), so every later call fails with a clear message.
@@ -473,14 +610,29 @@ export async function instantiate(imports = {}) {
     return out;
   };
   /** runs `f` (which calls into wasm); a panic, `exit` or trap becomes an exception and poisons the instance */
+  let depth = 0; // exported calls in progress (an imported function may call exports again)
   const enter = (f) => {
-    captured = "";
+    const nested = captured !== null; // an export called by an imported JS function keeps collecting the panic text
+    if (!nested) captured = "";
+    depth++;
     try {
       return f();
     } catch (e) {
       throw convert(e);
     } finally {
-      captured = null;
+      depth--;
+      if (!nested) captured = null;
+    }
+  };
+  /** runs the body of an imported function; an exception ends the program with a panic (Document 21 §9.12 item 6) */
+  const importCall = (f) => {
+    try {
+      return f();
+    } catch (e) {
+      if (e instanceof ExitSignal) throw e;
+      const text = "thread 'main' panicked: uncaught JavaScript exception: " + (e instanceof Error ? String(e) : typeof e === "string" ? e : (() => { try { return String(e); } catch (_) { return "(not printable)"; } })()) + "\n";
+      writeErr(text);
+      throw new ExitSignal(101);
     }
   };
   const convert = (e) => {
@@ -491,7 +643,7 @@ export async function instantiate(imports = {}) {
       return new MountainPanic(msg, e.code);
     }
     if (e instanceof WebAssembly.RuntimeError || e instanceof RangeError) {
-      const msg = "thread 'main' panicked: " + (e instanceof RangeError ? "stack overflow" : String(e.message));
+      const msg = "thread 'main' panicked: " + trapText(e);
       poison(msg);
       return new MountainTrap(msg);
     }
@@ -528,8 +680,11 @@ if (IS_NODE && process.argv[1]) {
 "#;
 
 const RUN_JS: &str = r#"
+  let running = false;
   async function run() {
     gate();
+    if (running || depth > 0) throw new Error("run() cannot be called while the program or an exported function is running (for example from an imported function)");
+    running = true;
     let code;
     try {
       code = ex._start();
@@ -538,13 +693,15 @@ const RUN_JS: &str = r#"
         code = e.code;
         poison("the program ended with exit code " + code);
       } else if (e instanceof WebAssembly.RuntimeError || e instanceof RangeError) {
-        const msg = e instanceof RangeError ? "stack overflow" : String(e.message);
+        const msg = trapText(e);
         put(2, new TextEncoder().encode("thread 'main' panicked: " + msg + "\n"));
         code = 101;
         poison("thread 'main' panicked: " + msg);
       } else {
         throw e;
       }
+    } finally {
+      running = false;
     }
     return code;
   }

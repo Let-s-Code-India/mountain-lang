@@ -196,6 +196,8 @@ pub struct Codegen<'ctx, 'a> {
     /// `(function key, plain name)` of the `export fn`s of the root package (Document 21 §9.3)
     export_fns: Vec<(String, String)>,
     export_sigs: Vec<ExportSig>,
+    import_fns: Vec<(String, String, String)>,
+    import_sigs: Vec<ImportSig>,
     /// keys of the `async fn`s (exports of those wait for milestone M7)
     async_fns: std::collections::HashSet<String>,
     /// `sret` temporaries that nothing else refers to: a big argument loaded from one is passed on directly.
@@ -336,6 +338,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             cur_sret: None,
             export_fns: Vec::new(),
             export_sigs: Vec::new(),
+            import_fns: Vec::new(),
+            import_sigs: Vec::new(),
             async_fns: Default::default(),
             fresh_slots: Default::default(),
             tail_calls: std::collections::HashSet::new(),
@@ -881,11 +885,20 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             if let Some(n) = &w.export {
                 self.export_fns.push((w.key.clone(), n.clone()));
             }
+            if let Some(j) = &w.decl.js_import {
+                let ns = match &j.namespace {
+                    None => "js".to_string(),
+                    Some(n) => format!("js:{}", n),
+                };
+                self.import_fns.push((w.key.clone(), ns, crate::resolve::plain_name(&w.key)));
+            }
         }
         if self.is_wasm() {
             self.collect_exports()?;
+            self.collect_imports()?;
         } else {
             self.export_fns.clear();
+            self.import_fns.clear();
         }
         // Pass 2: bodies.
         for w in &work {
@@ -1225,7 +1238,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         if !f.generics.0.is_empty() {
             return Err(CgErr(format!("internal error: generic function `{}` reached code generation without being monomorphized", f.name)));
         }
-        let Some(_) = &f.body else { return Err(CgErr("function without a body".into())) };
+        if f.body.is_none() && f.js_import.is_none() {
+            return Err(CgErr("function without a body".into()));
+        }
         self.cur_self = w.self_ty.clone();
         let r = self.declare_fn_inner(w);
         self.cur_self = None;
@@ -1302,6 +1317,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
 
     fn gen_fn(&mut self, w: &FnWork<'a>) -> R<()> {
         let f = w.decl;
+        if f.body.is_none() && f.js_import.is_some() {
+            return self.gen_import_wrapper(w);
+        }
         let (val, params, ret, self_kind) = {
             let i = &self.fns[&w.key];
             (i.val, i.params.clone(), i.ret.clone(), i.self_kind)
@@ -1572,7 +1590,7 @@ pub struct EnumLayoutRef<'ctx> {
 
 mod bigagg;
 pub mod export;
-pub use export::{ExportSig, WasmInterface};
+pub use export::{ExportSig, ImportSig, WasmInterface};
 mod closure;
 mod drops;
 mod dynamic;
