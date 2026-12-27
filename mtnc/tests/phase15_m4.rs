@@ -371,16 +371,10 @@ fn imports_that_this_milestone_cannot_do_say_which_milestone_does() {
     }
     let d = common::TempDir::new("p15m4err");
     let wrap = |decl: &str, call: &str| format!("#target(wasm) {{ {decl} }}\nfn main() {{ #target(wasm) {{ {call} }} }}\n");
-    let e = build_err(&wrap("import \"js\" fn f(a: Option<i32>);", "f(None);"), &d.path, "a");
-    assert!(e.contains("`import \"js\" fn f`: parameter `a` has the type `Option<i32>`") && e.contains("milestone M5 of Phase 15"), "{e}");
-    let e = build_err(&wrap("import \"js\" fn f() -> (i32, i32);", "let t = f();"), &d.path, "b");
-    assert!(e.contains("the return type") && e.contains("milestone M5"), "{e}");
     let e = build_err(&wrap("import \"js\" async fn f(a: i32) -> i32;", "let t = 1;"), &d.path, "c");
     assert!(e.contains("`import \"js\" async fn f`") && e.contains("milestone M7"), "{e}");
     let e = build_err(&wrap("import \"js:stdout\" fn f(a: i32);", "f(1);"), &d.path, "d");
     assert!(e.contains("the namespace `stdout` is reserved"), "{e}");
-    let e = build_err(&wrap("import \"js\" fn f(a: [bool]);", "let t = 1;"), &d.path, "e");
-    assert!(e.contains("arrays of anything but numbers") && e.contains("milestone M5"), "{e}");
     // the same host function declared twice with different types
     let e = build_err("#target(wasm) { import \"js\" fn f(a: i32); mod m { #target(wasm) { import \"js\" fn f(a: f64); } } }\nfn main() { }\n", &d.path, "f");
     assert!(e.contains("declared twice with different types") || e.contains("`f`"), "{e}");

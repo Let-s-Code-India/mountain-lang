@@ -161,7 +161,7 @@ fn the_module_exports_exactly_the_documented_names() {
     let d = common::TempDir::new("m3exports");
     let h = d.path.join("h.mjs");
     fs::write(&h, EXPORT_HARNESS).unwrap();
-    let fixed = "memory:memory _start:function __mtn_alloc:function __mtn_dealloc:function __mtn_live_bytes:function __stack_pointer:global";
+    let fixed = "memory:memory __mtn_alloc:function __mtn_dealloc:function __mtn_live_bytes:function __stack_pointer:global";
     let cases: [(&str, &str, &str); 4] = [
         // a plain program: no user export
         ("plain", "fn main() { println(\"hi\"); }\n", ""),
@@ -178,10 +178,38 @@ fn the_module_exports_exactly_the_documented_names() {
             fs::write(&s, text).unwrap();
             let o = d.path.join(format!("o_{name}_{release}"));
             build(&s, &o, release);
-            let want = format!("{fixed} {user}");
+            let want = format!("{fixed} _start:function {user}");
             let r = Command::new("node").arg(&h).arg(o.join(format!("{name}.wasm"))).arg(want.trim()).output().unwrap();
             let so = String::from_utf8_lossy(&r.stdout);
             assert!(r.status.success() && so.contains("OK"), "{name} release={release}: {so}");
         }
+    }
+}
+
+#[test]
+fn a_library_module_has_no_start_export() {
+    if !wasm_ready() {
+        return;
+    }
+    let d = common::TempDir::new("m3libexports");
+    let h = d.path.join("h.mjs");
+    fs::write(&h, EXPORT_HARNESS).unwrap();
+    let pkg = d.path.join("lib1");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(pkg.join("mountain.toml"), "[package]\nname = \"lib1\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(pkg.join("lib.mtn"), "export fn add(a: i32, b: i32) -> i32 { return a + b; }\n").unwrap();
+    for release in [false, true] {
+        let o = d.path.join(format!("o_{release}"));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_mtnc"));
+        c.arg("build").arg(&pkg).args(["--target", "wasm", "-o"]).arg(&o);
+        if release {
+            c.arg("--release");
+        }
+        let r = c.output().unwrap();
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        let want = "memory:memory __mtn_alloc:function __mtn_dealloc:function __mtn_live_bytes:function __stack_pointer:global add:function";
+        let r = Command::new("node").arg(&h).arg(o.join("lib1.wasm")).arg(want).output().unwrap();
+        let so = String::from_utf8_lossy(&r.stdout);
+        assert!(r.status.success() && so.contains("OK"), "library release={release}: {so}");
     }
 }

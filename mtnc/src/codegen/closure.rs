@@ -42,7 +42,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         Ok(self.abi_fn_type(ret_lt, &ps))
     }
 
-    fn make_fn_value(&mut self, code: PointerValue<'ctx>, env: PointerValue<'ctx>) -> R<V<'ctx>> {
+    pub(super) fn make_fn_value(&mut self, code: PointerValue<'ctx>, env: PointerValue<'ctx>) -> R<V<'ctx>> {
         let ft = self.fat_ty();
         let mut agg = ft.get_undef();
         agg = self.builder.build_insert_value(agg, code, 0, "code")?.into_struct_value();

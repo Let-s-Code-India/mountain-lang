@@ -196,8 +196,12 @@ pub struct Codegen<'ctx, 'a> {
     /// `(function key, plain name)` of the `export fn`s of the root package (Document 21 §9.3)
     export_fns: Vec<(String, String)>,
     export_sigs: Vec<ExportSig>,
+    /// `pub`-ness of every struct/enum and of each struct field (for the boundary types of Phase 15 M5)
+    type_vis: HashMap<String, (Visibility, Vec<Visibility>)>,
     import_fns: Vec<(String, String, String)>,
     import_sigs: Vec<ImportSig>,
+    /// function-value signatures of the boundary (callbacks, `callback.rs`)
+    cb_sigs: Vec<callback::CbSig>,
     /// keys of the `async fn`s (exports of those wait for milestone M7)
     async_fns: std::collections::HashSet<String>,
     /// `sret` temporaries that nothing else refers to: a big argument loaded from one is passed on directly.
@@ -338,8 +342,10 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             cur_sret: None,
             export_fns: Vec::new(),
             export_sigs: Vec::new(),
+            type_vis: HashMap::new(),
             import_fns: Vec::new(),
             import_sigs: Vec::new(),
+            cb_sigs: Vec::new(),
             async_fns: Default::default(),
             fresh_slots: Default::default(),
             tail_calls: std::collections::HashSet::new(),
@@ -916,6 +922,8 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         if errors.is_empty() && self.is_wasm() {
             if let Err(e) = self.gen_exports() {
                 errors.push(e.0);
+            } else if let Err(e) = self.gen_callbacks() {
+                errors.push(e.0);
             }
         }
         if errors.is_empty() {
@@ -974,6 +982,14 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     if packed || align.is_some() {
                         self.struct_layout.insert(s.name.clone(), (packed, align.unwrap_or(0)));
                     }
+                    if item.module.is_some() {
+                        let fv: Vec<Visibility> = match &s.body {
+                            StructBody::Named(fs) => fs.iter().map(|f| f.visibility).collect(),
+                            StructBody::Tuple(ts) => (0..ts.len()).map(|i| s.tuple_vis.get(i).copied().unwrap_or(Visibility::Private)).collect(),
+                            StructBody::Unit => Vec::new(),
+                        };
+                        self.type_vis.insert(s.name.clone(), (item.visibility, fv));
+                    }
                     self.structs.insert(s.name.clone(), (fields, is_tuple));
                 }
                 ItemKind::Enum(en) => {
@@ -986,6 +1002,9 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                         continue;
                     }
                     let vs = en.variants.iter().map(|v| (v.name.clone(), v.data.iter().map(resolve_type).collect())).collect();
+                    if item.module.is_some() {
+                        self.type_vis.insert(en.name.clone(), (item.visibility, Vec::new()));
+                    }
                     self.enums.insert(en.name.clone(), vs);
                 }
                 ItemKind::TargetBlock(kind, inner) => {
@@ -1589,8 +1608,11 @@ pub struct EnumLayoutRef<'ctx> {
 }
 
 mod bigagg;
+pub mod callback;
 pub mod export;
-pub use export::{ExportSig, ImportSig, WasmInterface};
+pub mod boundary;
+pub use boundary::{BNode, BT};
+pub use export::{bkind_of, BKind, ExportSig, ImportSig, WasmInterface};
 mod closure;
 mod drops;
 mod dynamic;

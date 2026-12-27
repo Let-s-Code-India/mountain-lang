@@ -590,6 +590,8 @@ fn build_wasm_in(unit: Unit, dir: &Path, name: &str, opts: &Options, clang: &str
     // the runtime is compiled by clang (freestanding, no builtins: `memcpy` & co. must not turn into calls to themselves)
     let cc = Command::new(clang)
         .args(["--target=wasm32-unknown-unknown", "-c", "-nostdlib", "-ffreestanding", "-fno-builtin", "-O2", "-Wall", "-Wextra", "-Werror"])
+        // a library (no `main`) has no `_start` export: it is not one of the documented extra exports (Doc 21 §9.6)
+        .args(if iface.has_main { &[][..] } else { &["-DMTN_NO_START"][..] })
         .arg(&rt)
         .arg("-o")
         .arg(&rt_obj)
@@ -605,7 +607,8 @@ fn build_wasm_in(unit: Unit, dir: &Path, name: &str, opts: &Options, clang: &str
         .arg(&rt_obj)
         .arg("-o")
         .arg(&wasm)
-        .args(["--no-entry", "--stack-first", "--export=_start", "--export=__stack_pointer", "-z", "stack-size=10485760", "--initial-memory=12582912"])
+        .args(["--no-entry", "--stack-first", "--export=__stack_pointer", "-z", "stack-size=10485760", "--initial-memory=12582912"])
+        .args(if iface.has_main { &["--export=_start"][..] } else { &[][..] })
         .output();
     match ld {
         Ok(o) if o.status.success() => {}

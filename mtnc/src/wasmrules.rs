@@ -231,7 +231,7 @@ impl<'a> Cx<'a> {
             StructBody::Named(fields) => {
                 for f in fields {
                     if f.visibility == Visibility::Private {
-                        return Err(format!("exported type `{}` has a private field `{}`; make the struct and every field `pub`", shown, f.name));
+                        return Err(format!("exported type `{}` has a private field `{}`; make the struct and every field `pub`", shown.rsplit("::").next().unwrap_or(shown), f.name));
                     }
                     let ty = apply(&f.ty, subst);
                     self.boundary(&ty, Pos::Inner).map_err(|e| format!("field `{}` of `{}`: {}", f.name, shown, e))?;
@@ -241,7 +241,7 @@ impl<'a> Cx<'a> {
             StructBody::Tuple(tys) => {
                 for (i, t) in tys.iter().enumerate() {
                     if s.tuple_vis.get(i).copied().unwrap_or(Visibility::Private) == Visibility::Private {
-                        return Err(format!("exported type `{}` has a private field `{}`; make every field `pub`", shown, i));
+                        return Err(format!("exported type `{}` has a private field `{}`; make every field `pub`", shown.rsplit("::").next().unwrap_or(shown), i));
                     }
                     let ty = apply(t, subst);
                     self.boundary(&ty, Pos::Inner).map_err(|e| format!("field {} of `{}`: {}", i, shown, e))?;

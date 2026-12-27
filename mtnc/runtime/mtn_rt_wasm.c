@@ -729,4 +729,6 @@ float powf(float x, float y) { return (float)pow((double)x, (double)y); }
 
 extern int __mtn_main(void); /* the generated `main` wrapper (named `__mtn_main` for wasm) */
 
+#ifndef MTN_NO_START
 __attribute__((export_name("_start"))) int _start(void) { return __mtn_main(); }
+#endif

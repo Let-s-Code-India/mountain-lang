@@ -18,24 +18,30 @@
 //! is written by the glue into a fresh `__mtn_alloc` buffer whose `(ptr, len, cap)` words land in the hidden FIRST
 //! parameter `out`; the wrapper takes ownership of that buffer.
 
+use super::boundary::*;
 use super::*;
 
 /// One exported function, as the glue generator needs it.
 #[derive(Clone, Debug)]
 pub struct ExportSig {
     pub name: String,
-    pub params: Vec<(String, Ty)>,
-    pub ret: Ty,
+    pub params: Vec<(String, BNode)>,
+    pub ret: BNode,
+    /// JS layout descriptors (only for the parameters/result that cross as memory images; empty otherwise)
+    pub param_desc: Vec<String>,
+    pub ret_desc: String,
 }
 
 /// One `import "js"` function, as the glue generator needs it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct ImportSig {
     /// the namespace as written: `"js"` or `"js:console"`
     pub namespace: String,
     pub name: String,
-    pub params: Vec<(String, Ty)>,
-    pub ret: Ty,
+    pub params: Vec<(String, BNode)>,
+    pub ret: BNode,
+    pub param_desc: Vec<String>,
+    pub ret_desc: String,
 }
 
 /// What the glue needs to know about a module.
@@ -45,9 +51,13 @@ pub struct WasmInterface {
     pub imports: Vec<ImportSig>,
     /// `true` when the module has `fn main` (a binary package); a library has no `run()`
     pub has_main: bool,
+    /// TypeScript declarations of the named types (structs, enums) the exports and imports use: (name, text)
+    pub decls: Vec<(String, String)>,
+    /// JS literals of the callback signatures (`{t, r}`), indexed by `sig`
+    pub callbacks: Vec<String>,
 }
 
-/// How a boundary type of this milestone crosses the boundary.
+/// How a boundary type crosses the boundary.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BKind {
     Unit,
@@ -56,39 +66,35 @@ pub enum BKind {
     /// integers up to 32 bits and `usize`/`isize` (wasm32): one `i32`
     Int32 { bits: u32, signed: bool },
     Int64 { signed: bool },
+    /// `i128`/`u128`: two `i64` halves as a parameter, a 16-byte memory image as a result
+    Int128 { signed: bool },
     F32,
     F64,
     Str,
     /// `[T]` (`None`) or `[T; N]` (`Some(N)`) of a numeric `T`
     Arr { elem: Ty, fixed: Option<u64> },
+    /// a function value: an `i32` handle (export) or `(code, env)` (import)
+    Fn,
+    /// everything else: a memory image (see `boundary.rs`)
+    Rich,
 }
 
-/// Classifies `t` as a boundary type of milestone M3 or says why it is not one (yet).
-pub fn boundary_kind(t: &Ty) -> Result<BKind, String> {
-    Ok(match t {
-        Ty::Unit => BKind::Unit,
-        Ty::Bool => BKind::Bool,
-        Ty::Char => BKind::Char,
-        Ty::I8 => BKind::Int32 { bits: 8, signed: true },
-        Ty::U8 => BKind::Int32 { bits: 8, signed: false },
-        Ty::I16 => BKind::Int32 { bits: 16, signed: true },
-        Ty::U16 => BKind::Int32 { bits: 16, signed: false },
-        Ty::I32 | Ty::Isize => BKind::Int32 { bits: 32, signed: true },
-        Ty::U32 | Ty::Usize => BKind::Int32 { bits: 32, signed: false },
-        Ty::I64 => BKind::Int64 { signed: true },
-        Ty::U64 => BKind::Int64 { signed: false },
-        Ty::F32 => BKind::F32,
-        Ty::F64 => BKind::F64,
-        Ty::StringTy => BKind::Str,
-        Ty::Array(e) if is_numeric(e) => BKind::Arr { elem: (**e).clone(), fixed: None },
-        Ty::Fixed(e, n) if is_numeric(e) => BKind::Arr { elem: (**e).clone(), fixed: Some(*n) },
-        Ty::I128 | Ty::U128 => return Err("`i128`/`u128` cross the boundary as `bigint` from milestone M5 of Phase 15 on".into()),
-        Ty::Array(_) | Ty::Fixed(..) => return Err("arrays of anything but numbers cross the boundary from milestone M5 of Phase 15 on".into()),
-        Ty::Tuple(_) | Ty::OptionTy(_) | Ty::ResultTy(..) | Ty::Named(_) | Ty::Generic(..) | Ty::Fn(..) => {
-            return Err("tuples, `Option`, `Result`, structs, enums and callbacks cross the boundary from milestone M5 of Phase 15 on".into())
-        }
-        other => return Err(format!("`{}` is not a boundary type", other)),
-    })
+/// The way `n` crosses the boundary.
+pub fn bkind_of(n: &BNode) -> BKind {
+    match &n.bt {
+        BT::Unit => BKind::Unit,
+        BT::Bool => BKind::Bool,
+        BT::Char => BKind::Char,
+        BT::Int { bits: 128, signed, .. } => BKind::Int128 { signed: *signed },
+        BT::Int { bits: 64, signed, .. } => BKind::Int64 { signed: *signed },
+        BT::Int { bits, signed, .. } => BKind::Int32 { bits: *bits, signed: *signed },
+        BT::F32 => BKind::F32,
+        BT::F64 => BKind::F64,
+        BT::Str => BKind::Str,
+        BT::Arr { elem, fixed } if elem.is_numeric_leaf() => BKind::Arr { elem: elem.ty.clone(), fixed: *fixed },
+        BT::Fn { .. } => BKind::Fn,
+        _ => BKind::Rich,
+    }
 }
 
 pub fn is_numeric(t: &Ty) -> bool {
@@ -108,7 +114,74 @@ pub fn elem_size(t: &Ty) -> u64 {
 impl<'ctx, 'a> Codegen<'ctx, 'a> {
     /// The wasm interface of the generated module (valid after `generate`).
     pub fn wasm_interface(&self) -> WasmInterface {
-        WasmInterface { exports: self.export_sigs.clone(), imports: self.import_sigs.clone(), has_main: self.fns.contains_key("main") }
+        let mut decls = Vec::new();
+        for s in &self.export_sigs {
+            for (_, p) in &s.params {
+                collect_decls(p, &mut decls);
+            }
+            collect_decls(&s.ret, &mut decls);
+        }
+        for s in &self.import_sigs {
+            for (_, p) in &s.params {
+                collect_decls(p, &mut decls);
+            }
+            collect_decls(&s.ret, &mut decls);
+        }
+        WasmInterface { exports: self.export_sigs.clone(), imports: self.import_sigs.clone(), has_main: self.fns.contains_key("main"), decls, callbacks: self.cb_sigs.iter().map(|s| s.js.clone()).collect() }
+    }
+
+    /// Classifies the parameters and the result of a boundary function; layouts for the ones that are memory images.
+    fn classify_sig(&mut self, ctx: &str, label: &str, params: &[(String, Ty)], ret: &Ty, errors: &mut Vec<String>) -> Option<(Vec<(String, BNode)>, BNode, Vec<String>, String)> {
+        let mut ok = true;
+        let mut nodes = Vec::new();
+        let mut descs = Vec::new();
+        for (pn, t) in params {
+            match self.classify_boundary(t, ctx, false) {
+                Ok(n) => {
+                    let d = if bkind_of(&n) == BKind::Rich || matches!(bkind_of(&n), BKind::Int128 { .. }) {
+                        match self.layout_js(&n) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                errors.push(format!("{}: parameter `{}`: {}", label, pn, e.0));
+                                ok = false;
+                                String::new()
+                            }
+                        }
+                    } else {
+                        String::new()
+                    };
+                    descs.push(d);
+                    nodes.push((pn.clone(), n));
+                }
+                Err(why) => {
+                    errors.push(format!("{}: parameter `{}`: {}", label, pn, why));
+                    ok = false;
+                }
+            }
+        }
+        let rn = match self.classify_boundary(ret, ctx, true) {
+            Ok(n) => n,
+            Err(why) => {
+                errors.push(format!("{}: the result: {}", label, why));
+                return None;
+            }
+        };
+        let rd = if bkind_of(&rn) == BKind::Rich || matches!(bkind_of(&rn), BKind::Int128 { .. }) {
+            match self.layout_js(&rn) {
+                Ok(d) => d,
+                Err(e) => {
+                    errors.push(format!("{}: the result: {}", label, e.0));
+                    return None;
+                }
+            }
+        } else {
+            String::new()
+        };
+        if ok {
+            Some((nodes, rn, descs, rd))
+        } else {
+            None
+        }
     }
 
     /// Checks every export's types and records its signature (run before any code is generated).
@@ -123,20 +196,13 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 errors.push(format!("the export name `{}` is reserved (the module and its glue use it: `memory`, `run`, `liveBytes`, `instantiate`, `_start` and names starting with `__mtn_`); rename the function", name));
                 continue;
             }
-            let is_async = self.async_fns.contains(key);
-            if is_async {
+            if self.async_fns.contains(key) {
                 errors.push(format!("`export async fn {}`: `async` exports arrive with milestone M7 of Phase 15 (Document 21 §9.13)", name));
                 continue;
             }
-            for (pn, t) in &params {
-                if let Err(why) = boundary_kind(t) {
-                    errors.push(format!("`export fn {}`: parameter `{}` has the type `{}`, which is not supported yet: {}", name, pn, t, why));
-                }
+            if let Some((nodes, rn, descs, rd)) = self.classify_sig("`export`", &format!("`export fn {}`", name), &params, &ret, &mut errors) {
+                self.export_sigs.push(ExportSig { name: name.clone(), params: nodes, ret: rn, param_desc: descs, ret_desc: rd });
             }
-            if let Err(why) = boundary_kind(&ret) {
-                errors.push(format!("`export fn {}`: the return type `{}` is not supported yet: {}", name, ret, why));
-            }
-            self.export_sigs.push(ExportSig { name: name.clone(), params, ret });
         }
         if errors.is_empty() {
             Ok(())
@@ -161,30 +227,33 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let i64t = self.context.i64_type();
         let ut = self.usize_ty();
         let ptrt = self.context.ptr_type(AddressSpace::default());
-        let (callee, params_info) = {
-            let i = &self.fns[key];
-            (i.val, i.params.clone())
-        };
-        let rk = boundary_kind(&s.ret).map_err(CgErr)?;
-        let ret_is_buf = matches!(rk, BKind::Str | BKind::Arr { .. });
+        let callee = self.fns[key].val;
+        let rk = bkind_of(&s.ret);
+        let ret_has_out = matches!(rk, BKind::Str | BKind::Arr { .. } | BKind::Rich | BKind::Int128 { .. });
         // ---- the wasm signature
         let mut lls: Vec<BasicMetadataTypeEnum> = Vec::new();
-        if ret_is_buf {
+        if ret_has_out {
             lls.push(ptrt.into());
         }
         let mut kinds = Vec::new();
-        for (_, t) in &s.params {
-            let k = boundary_kind(t).map_err(CgErr)?;
+        for (_, n) in &s.params {
+            let k = bkind_of(n);
             match &k {
                 BKind::Unit => return Err(CgErr(format!("`export fn {}`: a `()` parameter has no value to pass", s.name))),
                 BKind::Bool | BKind::Char | BKind::Int32 { .. } => lls.push(i32t.into()),
                 BKind::Int64 { .. } => lls.push(i64t.into()),
+                BKind::Int128 { .. } => {
+                    lls.push(i64t.into());
+                    lls.push(i64t.into());
+                }
                 BKind::F32 => lls.push(self.context.f32_type().into()),
                 BKind::F64 => lls.push(self.context.f64_type().into()),
                 BKind::Str | BKind::Arr { .. } => {
                     lls.push(ptrt.into());
                     lls.push(ut.into());
                 }
+                BKind::Rich => lls.push(ptrt.into()),
+                BKind::Fn => lls.push(i32t.into()),
             }
             kinds.push(k);
         }
@@ -194,7 +263,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             BKind::Int64 { .. } => i64t.fn_type(&lls, false),
             BKind::F32 => self.context.f32_type().fn_type(&lls, false),
             BKind::F64 => self.context.f64_type().fn_type(&lls, false),
-            BKind::Str | BKind::Arr { .. } => self.context.void_type().fn_type(&lls, false),
+            BKind::Str | BKind::Arr { .. } | BKind::Rich | BKind::Int128 { .. } | BKind::Fn => self.context.void_type().fn_type(&lls, false),
         };
         let w = self.module.add_function(&format!("__mtn_export_{}", s.name), ft, None);
         w.add_attribute(AttributeLoc::Function, self.context.create_string_attribute("wasm-export-name", &s.name));
@@ -208,14 +277,15 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.dead = false;
         self.position(body_bb);
         let mut idx = 0u32;
-        let out = if ret_is_buf {
+        let out = if ret_has_out {
             idx += 1;
             Some(w.get_nth_param(0).unwrap().into_pointer_value())
         } else {
             None
         };
         let mut vals: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
-        for (i, (_, t)) in s.params.iter().enumerate() {
+        for (i, (_, n)) in s.params.iter().enumerate() {
+            let t = &n.ty;
             let lt = self.llty(t)?;
             let v: BasicValueEnum<'ctx> = match &kinds[i] {
                 BKind::Bool => {
@@ -241,6 +311,16 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     let p = w.get_nth_param(idx).unwrap();
                     idx += 1;
                     p
+                }
+                BKind::Int128 { .. } => {
+                    let lo = w.get_nth_param(idx).unwrap().into_int_value();
+                    let hi = w.get_nth_param(idx + 1).unwrap().into_int_value();
+                    idx += 2;
+                    let i128t = self.context.i128_type();
+                    let lo = self.builder.build_int_z_extend(lo, i128t, "lo")?;
+                    let hi = self.builder.build_int_z_extend(hi, i128t, "hi")?;
+                    let hi = self.builder.build_left_shift(hi, i128t.const_int(64, false), "hish")?;
+                    self.builder.build_or(lo, hi, "i128")?.into()
                 }
                 BKind::Str | BKind::Arr { fixed: None, .. } => {
                     let p = w.get_nth_param(idx).unwrap().into_pointer_value();
@@ -269,13 +349,27 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     }
                     self.builder.build_load(lt, slot, "fixedv")?
                 }
+                BKind::Rich => {
+                    // a memory image made by the glue: load the value (ownership of every inner buffer moves into it)
+                    let p = w.get_nth_param(idx).unwrap().into_pointer_value();
+                    idx += 1;
+                    let v = self.builder.build_load(lt, p, "img")?;
+                    let (size, align) = self.size_align(n)?;
+                    self.call_dealloc(p, ut.const_int(size.max(1), false), ut.const_int(align, false))?;
+                    v
+                }
+                BKind::Fn => {
+                    let h = w.get_nth_param(idx).unwrap().into_int_value();
+                    idx += 1;
+                    let BT::Fn { sig, .. } = &n.bt else { unreachable!() };
+                    self.js_fn_value(h, *sig)?
+                }
                 BKind::Unit => unreachable!(),
             };
             vals.push(v.into());
         }
-        let _ = params_info;
         // ---- the call
-        let ret_lt = if is_unit_like(&s.ret) { None } else { Some(self.llty(&s.ret)?) };
+        let ret_lt = if is_unit_like(&s.ret.ty) { None } else { Some(self.llty(&s.ret.ty)?) };
         let (cargs, sret) = self.abi_args(&vals, ret_lt)?;
         let call = self.builder.build_call(callee, &cargs, "")?;
         let result = self.abi_result(call, sret, ret_lt)?;
@@ -304,6 +398,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 };
                 self.builder.build_return(Some(&r))?;
             }
+            (BKind::Rich, Some(v)) | (BKind::Int128 { .. }, Some(v)) => {
+                // the glue allocated the image; the value (and its buffers) now belong to the glue
+                let out = out.unwrap();
+                self.builder.build_store(out, v)?;
+                self.builder.build_return(None)?;
+            }
             (BKind::Str, Some(h)) | (BKind::Arr { fixed: None, .. }, Some(h)) => {
                 let out = out.unwrap();
                 let h = h.into_struct_value();
@@ -316,7 +416,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
             (BKind::Arr { elem, fixed: Some(n) }, Some(v)) => {
                 let out = out.unwrap();
-                let lt = self.llty(&s.ret)?;
+                let lt = self.llty(&s.ret.ty)?;
                 let es = elem_size(elem);
                 let bytes = n * es;
                 let (ptr, cap): (BasicValueEnum<'ctx>, u64) = if *n == 0 {
@@ -362,31 +462,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 errors.push(format!("`import \"{}\"`: the namespace `{}` is reserved for the output callbacks of `instantiate` (Document 21 §9.5); use another name", ns, obj));
                 continue;
             }
-            let mut ok = true;
-            for (pn, t) in &params {
-                match boundary_kind(t) {
-                    Err(why) => {
-                        ok = false;
-                        errors.push(format!("`import \"{}\" fn {}`: parameter `{}` has the type `{}`, which is not supported yet: {}", ns, name, pn, t, why));
-                    }
-                    Ok(BKind::Unit) => {
-                        ok = false;
-                        errors.push(format!("`import \"{}\" fn {}`: a `()` parameter has no value to pass", ns, name));
-                    }
-                    Ok(_) => {}
-                }
-            }
-            if let Err(why) = boundary_kind(&ret) {
-                ok = false;
-                errors.push(format!("`import \"{}\" fn {}`: the return type `{}` is not supported yet: {}", ns, name, ret, why));
-            }
-            if !ok {
-                continue;
-            }
-            let sig = ImportSig { namespace: ns.clone(), name: name.clone(), params, ret };
+            let Some((nodes, rn, descs, rd)) = self.classify_sig("`import \"js\"`", &format!("`import \"{}\" fn {}`", ns, name), &params, &ret, &mut errors) else { continue };
+            let sig = ImportSig { namespace: ns.clone(), name: name.clone(), params: nodes, ret: rn, param_desc: descs, ret_desc: rd };
             // two declarations of the same host function (in different modules) must agree on the types
             if let Some(prev) = self.import_sigs.iter().find(|s| s.namespace == sig.namespace && s.name == sig.name) {
-                let same = prev.ret == sig.ret && prev.params.iter().map(|p| &p.1).eq(sig.params.iter().map(|p| &p.1));
+                let same = prev.ret.ty == sig.ret.ty && prev.params.iter().map(|p| &p.1.ty).eq(sig.params.iter().map(|p| &p.1.ty));
                 if !same {
                     errors.push(format!("the host function `{}` of `\"{}\"` is declared twice with different types", sig.name, sig.namespace));
                 }
@@ -415,24 +495,34 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             let (_, ns, plain) = self.import_fns.iter().find(|(k, _, _)| *k == w.key).cloned().ok_or_else(|| CgErr("internal: unknown import".into()))?;
             (ns, plain)
         };
-        let rk = boundary_kind(&ret).map_err(CgErr)?;
-        let ret_is_buf = matches!(rk, BKind::Str | BKind::Arr { .. });
+        let sig = self.import_sigs.iter().find(|s| s.namespace == ns && s.name == plain).cloned().ok_or_else(|| CgErr("internal: import without a signature".into()))?;
+        let rk = bkind_of(&sig.ret);
+        let ret_has_out = matches!(rk, BKind::Str | BKind::Arr { .. } | BKind::Rich | BKind::Int128 { .. });
         let mut lls: Vec<BasicMetadataTypeEnum> = Vec::new();
-        if ret_is_buf {
+        if ret_has_out {
             lls.push(ptrt.into());
         }
         let mut kinds = Vec::new();
-        for p in &params {
-            let k = boundary_kind(&p.ty).map_err(CgErr)?;
+        for (_, n) in &sig.params {
+            let k = bkind_of(n);
             match &k {
                 BKind::Unit => return Err(CgErr("a `()` parameter has no value to pass".into())),
                 BKind::Bool | BKind::Char | BKind::Int32 { .. } => lls.push(i32t.into()),
                 BKind::Int64 { .. } => lls.push(i64t.into()),
+                BKind::Int128 { .. } => {
+                    lls.push(i64t.into());
+                    lls.push(i64t.into());
+                }
                 BKind::F32 => lls.push(self.context.f32_type().into()),
                 BKind::F64 => lls.push(self.context.f64_type().into()),
                 BKind::Str | BKind::Arr { .. } => {
                     lls.push(ptrt.into());
                     lls.push(ut.into());
+                }
+                BKind::Rich => lls.push(ptrt.into()),
+                BKind::Fn => {
+                    lls.push(i32t.into());
+                    lls.push(i32t.into());
                 }
             }
             kinds.push(k);
@@ -443,7 +533,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             BKind::Int64 { .. } => i64t.fn_type(&lls, false),
             BKind::F32 => self.context.f32_type().fn_type(&lls, false),
             BKind::F64 => self.context.f64_type().fn_type(&lls, false),
-            BKind::Str | BKind::Arr { .. } => self.context.void_type().fn_type(&lls, false),
+            BKind::Str | BKind::Arr { .. } | BKind::Rich | BKind::Int128 { .. } | BKind::Fn => self.context.void_type().fn_type(&lls, false),
         };
         let sym = format!("__mtn_import_{}_{}", ns.replace(':', "_"), plain);
         let imp = match self.module.get_function(&sym) {
@@ -475,18 +565,31 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         let mut args: Vec<BasicMetadataValueEnum<'ctx>> = Vec::new();
         let mut out_slot = None;
-        if ret_is_buf {
-            let at = ut.array_type(3);
-            let slot = self.alloca(at.into(), "out")?;
-            for k in 0..3u64 {
-                let p = unsafe { self.builder.build_in_bounds_gep(ut, slot, &[ut.const_int(k, false)], "o")? };
-                self.builder.build_store(p, ut.const_zero())?;
-            }
+        if ret_has_out {
+            let slot = match &rk {
+                BKind::Str | BKind::Arr { .. } => {
+                    let at = ut.array_type(3);
+                    let slot = self.alloca(at.into(), "out")?;
+                    for k in 0..3u64 {
+                        let p = unsafe { self.builder.build_in_bounds_gep(ut, slot, &[ut.const_int(k, false)], "o")? };
+                        self.builder.build_store(p, ut.const_zero())?;
+                    }
+                    slot
+                }
+                _ => {
+                    // the glue writes the whole value image into this slot
+                    let lt = self.llty(&ret)?;
+                    let slot = self.alloca(lt, "outimg")?;
+                    self.builder.build_store(slot, lt.const_zero())?;
+                    slot
+                }
+            };
             out_slot = Some(slot);
             args.push(slot.into());
         }
-        // (ptr, bytes, align) of the buffers to give back after the call
+        // (ptr, bytes, align) of the buffers to give back after the call; drop glue calls for rich parameters
         let mut frees: Vec<(BasicValueEnum<'ctx>, IntValue<'ctx>, u64)> = Vec::new();
+        let mut drops: Vec<(Ty, PointerValue<'ctx>)> = Vec::new();
         for (i, p) in params.iter().enumerate() {
             let pv = val.get_nth_param(llidx).unwrap();
             llidx += 1;
@@ -508,6 +611,15 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     });
                 }
                 BKind::Int64 { .. } | BKind::F32 | BKind::F64 => args.push(v.into()),
+                BKind::Int128 { .. } => {
+                    let iv = v.into_int_value();
+                    let i128t = self.context.i128_type();
+                    let lo = self.builder.build_int_truncate(iv, i64t, "lo")?;
+                    let sh = self.builder.build_right_shift(iv, i128t.const_int(64, false), false, "hish")?;
+                    let hi = self.builder.build_int_truncate(sh, i64t, "hi")?;
+                    args.push(lo.into());
+                    args.push(hi.into());
+                }
                 BKind::Str | BKind::Arr { fixed: None, .. } => {
                     let es = match &kinds[i] {
                         BKind::Arr { elem, .. } => elem_size(elem),
@@ -528,6 +640,23 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     args.push(slot.into());
                     args.push(ut.const_int(*n, false).into());
                 }
+                BKind::Rich => {
+                    // the glue reads the value out of this image; Mountain keeps ownership and drops it afterwards
+                    let slot = self.alloca(plt, "richarg")?;
+                    self.builder.build_store(slot, v)?;
+                    args.push(slot.into());
+                    if self.needs_drop(&p.ty) {
+                        drops.push((p.ty.clone(), slot));
+                    }
+                }
+                BKind::Fn => {
+                    // ownership of the closure moves to the JS wrapper (`.free()` drops it)
+                    let sv = v.into_struct_value();
+                    let code = self.builder.build_extract_value(sv, 0, "code")?.into_pointer_value();
+                    let env = self.builder.build_extract_value(sv, 1, "env")?.into_pointer_value();
+                    args.push(self.builder.build_ptr_to_int(code, i32t, "c")?.into());
+                    args.push(self.builder.build_ptr_to_int(env, i32t, "e")?.into());
+                }
                 BKind::Unit => unreachable!(),
             }
         }
@@ -535,11 +664,16 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         for (ptr, bytes, es) in &frees {
             self.call_dealloc(ptr.into_pointer_value(), *bytes, ut.const_int(*es, false))?;
         }
+        for (ty, slot) in &drops {
+            let g = self.drop_glue(ty)?;
+            self.builder.build_call(g, &[(*slot).into()], "")?;
+        }
         let rv = match call.try_as_basic_value() {
             ValueKind::Basic(v) => Some(v),
             ValueKind::Instruction(_) => None,
         };
         match &rk {
+            BKind::Fn => unreachable!(),
             BKind::Unit => {
                 self.builder.build_return(None)?;
             }
@@ -555,6 +689,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 let tt = self.llty(&ret)?.into_int_type();
                 let r: BasicValueEnum<'ctx> = if *bits < 32 { self.builder.build_int_truncate(v, tt, "t")?.into() } else { v.into() };
                 self.abi_return(r)?;
+            }
+            BKind::Rich | BKind::Int128 { .. } => {
+                let lt = self.llty(&ret)?;
+                let v = self.builder.build_load(lt, out_slot.unwrap(), "img")?;
+                self.abi_return(v)?;
             }
             BKind::Str | BKind::Arr { fixed: None, .. } => {
                 let slot = out_slot.unwrap();

@@ -399,13 +399,9 @@ fn boundary_types_of_later_milestones_give_one_clear_message() {
         return;
     }
     let cases: &[(&str, &str, &str)] = &[
-        ("export fn f(a: i128) -> i32 { return 1; }\nfn main() {}\n", "i128", "milestone M5"),
-        ("export fn f(a: i32) -> Option<i32> { return Some(a); }\nfn main() {}\n", "Option", "milestone M5"),
-        ("struct P { pub x: i32 }\nexport fn f(a: P) -> i32 { return 1; }\nfn main() {}\n", "`export fn f`: parameter `a`", "milestone M5"),
-        ("export fn f(a: (i32, i32)) -> i32 { return 1; }\nfn main() {}\n", "tuples", "milestone M5"),
-        ("export fn f(a: [bool]) -> i32 { return 1; }\nfn main() {}\n", "arrays of anything but numbers", "milestone M5"),
         ("export async fn f(a: i32) -> i32 { return a; }\nfn main() {}\n", "`async` exports", "milestone M7"),
     ];
+
     for reserved in ["memory", "run", "liveBytes", "_start", "__mtn_alloc"] {
         let d = common::TempDir::new("p15m3res");
         let f = d.path.join("r.mtn");
