@@ -536,3 +536,28 @@ void [big, t, o, c, ids, r];
         assert!(text.contains(must), "tsc output lacks `{must}`:\n{text}");
     }
 }
+
+// ------------------------------------------------------------------------------------------------ register 204
+
+#[test]
+fn a_closure_given_to_a_javascript_function_must_not_borrow() {
+    if !wasm_ready() {
+        return;
+    }
+    let d = common::TempDir::new("p15m5esc");
+    let head = "#target(wasm) { import \"js\" fn keep(cb: fn(i32) -> i32); }\nfn named(x: i32) -> i32 { return x + 1; }\n";
+    let msg = "a closure given to a JavaScript function may be kept and called later, so it cannot borrow";
+    let bad: &[(&str, &str)] = &[
+        ("fn go() { let base = 1000; keep(|x: i32| x + base); }\nfn main() {}\n", "`base`"),
+        ("fn go() { let base = 1000; let f = |x: i32| x + base; keep(f); }\nfn main() {}\n", "`base`"),
+        ("fn go(r: borrow i32) { keep(move |x: i32| x + *r); }\nfn main() {}\n", "`r`"),
+    ];
+    for (k, (body, who)) in bad.iter().enumerate() {
+        let e = build_err(&format!("{head}{body}"), &d.path, &format!("bad{k}"));
+        assert!(e.contains(msg) && e.contains(who) && e.contains("capture it with `move` (Document 21 §9.12 item 7)"), "case {k}:\n{e}");
+    }
+    let good = format!("{head}fn go() {{ let base = 1000; keep(move |x: i32| x + base); keep(|x: i32| x + 1); keep(named); let f = move |x: i32| x + base; keep(f); }}\nfn main() {{}}\n");
+    let f = d.path.join("good.mtn");
+    fs::write(&f, good).unwrap();
+    build(&f, &d.path.join("goodout"), false).unwrap_or_else(|e| panic!("{e}"));
+}

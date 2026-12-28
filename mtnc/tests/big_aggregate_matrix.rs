@@ -6,8 +6,8 @@
 //!  - `programs/` (61 programs) have goldens made by the Phase 15 M1 compiler (before the large-aggregate ABI),
 //!    `golden/<name>_N<N>.expected` = stdout, stderr, then `exit=<code>`;
 //!  - `new/` programs print values that do not depend on N, with the expected output in `new/<name>.expected`.
-//! On wasm, programs that need tasks, channels, locks or actors must give the one gate message (never an internal
-//! error) until milestone M6, and their LLVM module must still verify (`build --emit-ir --target wasm`).
+//! On wasm (since milestone M6) programs that use tasks, channels, locks or actors run for real and must give the same
+//! output; only `thread::spawnOS` gives the one gate message (Phase 22), and its LLVM module must still verify.
 //! Source scan: the strings `internal error: LLVM rejected` and `large-aggregate lowering does not handle` (and any
 //! `internal` message) must never appear in the output of any run.
 mod common;
@@ -69,7 +69,7 @@ fn cases() -> Vec<Case> {
 const SIZES: [usize; 4] = [8, 128, 129, 2048];
 
 fn is_gate(err: &str) -> bool {
-    err.starts_with("this program uses ") && err.contains("gets in Phase 15 milestone M6; build it with --target native for now") || err.starts_with("`thread::spawnOS` needs OS threads, which the wasm target does not have")
+    err.starts_with("`thread::spawnOS` needs OS threads, which the wasm target does not have")
 }
 
 /// runs one program at one size in one mode; returns a description of the problem, if any
@@ -95,7 +95,7 @@ fn check(case: &Case, n: usize, wasm: bool, release: bool, scratch: &Path) -> Op
         }
     }
     if wasm && code == 1 && out.is_empty() && is_gate(&err) {
-        // the pre-M6 gate: the module itself must still be valid
+        // the spawnOS gate: the module itself must still be valid
         let o = mtnc().arg("build").arg(&f).args(["--target", "wasm", "--emit-ir"]).output().unwrap();
         if !o.status.success() {
             return Some(format!("{label}: gate, but the LLVM module does not verify: {}", String::from_utf8_lossy(&o.stderr)));

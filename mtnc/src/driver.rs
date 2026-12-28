@@ -527,48 +527,17 @@ pub fn build_wasm_unit(unit: Unit, dir: &Path, name: &str, opts: &Options) -> Re
     result
 }
 
-/// Until milestone M6 the wasm runtime has no tasks, channels, locks, actors or async support: a program that needs
-/// them gets ONE clear message instead of a linker error (manager's F3, 2026-12-19). `thread::spawnOS` is final
-/// (Document 21 §9.9 rule 5).
+/// The wasm runtime has tasks, channels, locks, actors and async support (milestone M6). Only OS threads do not exist:
+/// `thread::spawnOS` is a compile error here (Document 21 §9.9 rule 5).
 fn wasm_runtime_gate(m: &inkwell::module::Module) -> Option<String> {
-    let mut undefined: Vec<String> = Vec::new();
     let mut f = m.get_first_function();
     while let Some(func) = f {
-        if func.count_basic_blocks() == 0 {
-            let n = func.get_name().to_string_lossy().to_string();
-            if n.starts_with("__mtn_rt_") || n.starts_with("__mtn_chan_") || n.starts_with("__mtn_lock_") {
-                undefined.push(n);
-            }
+        if func.count_basic_blocks() == 0 && func.get_name().to_string_lossy() == "__mtn_rt_spawn_os" {
+            return Some("`thread::spawnOS` needs OS threads, which the wasm target does not have (planned with `--threads`, Phase 22)".to_string());
         }
         f = func.get_next_function();
     }
-    if undefined.is_empty() {
-        return None;
-    }
-    if undefined.iter().any(|n| n == "__mtn_rt_spawn_os") {
-        return Some("`thread::spawnOS` needs OS threads, which the wasm target does not have (planned with `--threads`, Phase 22)".to_string());
-    }
-    let has = |pre: &[&str]| undefined.iter().any(|n| pre.iter().any(|p| n.starts_with(p)));
-    let mut uses: Vec<&str> = Vec::new();
-    if has(&["__mtn_rt_spawn", "__mtn_rt_join", "__mtn_rt_yield", "__mtn_rt_handle_drop", "__mtn_rt_pin"]) {
-        uses.push("tasks");
-    }
-    if has(&["__mtn_chan_"]) {
-        uses.push("channels");
-    }
-    if has(&["__mtn_lock_"]) {
-        uses.push("locks");
-    }
-    if has(&["__mtn_rt_actor_"]) {
-        uses.push("actors");
-    }
-    if has(&["__mtn_rt_spawn_future", "__mtn_rt_await_join", "__mtn_rt_block_on", "__mtn_rt_sleep_wait", "__mtn_rt_deadline_ns"]) {
-        uses.push("async code");
-    }
-    if uses.is_empty() {
-        uses.push("tasks");
-    }
-    Some(format!("this program uses {} which the wasm target gets in Phase 15 milestone M6; build it with --target native for now", uses.join(", ")))
+    None
 }
 
 fn build_wasm_in(unit: Unit, dir: &Path, name: &str, opts: &Options, clang: &str, wasm_ld: &str, tmp: &Path) -> Result<(), Vec<String>> {

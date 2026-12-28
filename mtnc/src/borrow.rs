@@ -236,6 +236,8 @@ pub struct BorrowChecker {
     struct_copy: HashMap<String, bool>,
     struct_fields: HashMap<String, Vec<Type>>,
     functions: HashMap<String, FnRefShape>,
+    /// `import "js"` functions: indices of their function-value parameters (Phase 15 M5 Task 0, register 204)
+    js_fn_params: HashMap<String, Vec<usize>>,
     /// Addresses of expressions whose type owns heap memory (from the type checker, Phase 11c).
     owning: std::collections::HashSet<usize>,
     /// Addresses of expressions of function type `fn(..) -> ..` (Phase 12 M1).
@@ -256,6 +258,7 @@ impl BorrowChecker {
             struct_copy: HashMap::new(),
             struct_fields: HashMap::new(),
             functions: HashMap::new(),
+            js_fn_params: HashMap::new(),
             owning: std::collections::HashSet::new(),
             fn_exprs: std::collections::HashSet::new(),
             join_receivers: std::collections::HashSet::new(),
@@ -332,6 +335,12 @@ impl BorrowChecker {
     }
 
     fn register_fn(&mut self, f: &FnDecl) {
+        if f.js_import.is_some() {
+            let idx: Vec<usize> = f.params.iter().enumerate().filter(|(_, p)| matches!(p.ty, Type::Fn(..))).map(|(i, _)| i).collect();
+            if !idx.is_empty() {
+                self.js_fn_params.insert(f.name.clone(), idx);
+            }
+        }
         let ret_is_ref = matches!(f.return_type, Some(Type::Ref { .. }));
         self.functions.insert(f.name.clone(), FnRefShape { ret_is_ref });
     }
@@ -444,6 +453,7 @@ impl BorrowChecker {
                 next_serial: 0,
                 closure_info: HashMap::new(),
                 by_ref_closures: std::collections::HashSet::new(),
+                ref_params: f.params.iter().filter(|p| matches!(p.ownership, OwnershipMod::Borrow | OwnershipMod::BorrowMut) || matches!(p.ty, Type::Ref { .. })).map(|p| p.name.clone()).collect(),
                 ident_is_fn: false,
             };
             fc.scopes.push(Scope::default());
@@ -603,6 +613,8 @@ struct FnChecker<'a> {
     closure_info: HashMap<usize, ClosureInfo>,
     /// Names bound to a closure that borrows locals of this function (`let f = || x;`).
     by_ref_closures: std::collections::HashSet<String>,
+    /// parameters that are references (`borrow`, `borrow mut`, `&T`)
+    ref_params: std::collections::HashSet<String>,
     ident_is_fn: bool,
 }
 
@@ -1049,7 +1061,7 @@ impl<'a> FnChecker<'a> {
             let (captures, moved) = self.walk_closure_body_for_captures(c);
             let info = self.apply_closure_captures(init as *const Expr as usize, c, captures, moved, Some(name), block, idx);
             let sources: Vec<String> =
-                info.captures.iter().filter(|(_, m)| *m != CapMode::Move).map(|(n, _)| n.clone()).collect();
+                info.captures.iter().filter(|(n, m)| *m != CapMode::Move || self.ref_params.contains(n)).map(|(n, _)| n.clone()).collect();
             // Phase 12 M1 (Document 10 §9.5): a closure that owns its environment is a move-only
             // value; one that only borrows is freely copyable (it owns nothing).
             let binding = Binding { is_copy: !info.owning, moved: false, borrow_sources: sources.clone() };
@@ -1527,6 +1539,7 @@ impl<'a> FnChecker<'a> {
                 self.check_expr(callee, block, idx);
                 self.check_call_args(args, block, idx);
                 self.forbid_escaping_borrowing_closure(expr);
+                self.check_js_closure_args(callee, args);
                 if let Expr::Path(segs) = callee.as_ref() {
                     if segs.len() == 2 && segs[0] == "thread" && segs[1] == "spawnOS" {
                         if let Some(a) = args.first() {
@@ -1669,6 +1682,53 @@ impl<'a> FnChecker<'a> {
                 });
             }
             Expr::Query(_) => {}
+        }
+    }
+
+    /// Register 204: a closure given to an `import "js"` function may be kept by JavaScript and called later, so it
+    /// follows the escape rule of `spawn`: it captures nothing, or it is a `move` closure, or it is a named function.
+    fn check_js_closure_args(&mut self, callee: &Expr, args: &[Arg]) {
+        let name = match callee {
+            Expr::Ident(n) => n.clone(),
+            Expr::Path(segs) => match segs.last() {
+                Some(n) => n.clone(),
+                None => return,
+            },
+            _ => return,
+        };
+        let Some(idx) = self.checker.js_fn_params.get(&name).cloned() else { return };
+        for i in idx {
+            if let Some(a) = args.get(i) {
+                self.check_js_closure(&a.value);
+            }
+        }
+    }
+
+    fn check_js_closure(&mut self, e: &Expr) {
+        let bad = |this: &mut Self, n: &str| {
+            this.err(format!(
+                "a closure given to a JavaScript function may be kept and called later, so it cannot borrow `{}` from this function: capture it with `move` (Document 21 §9.12 item 7)",
+                n
+            ));
+        };
+        match e {
+            Expr::Paren(i) => self.check_js_closure(i),
+            Expr::Closure(_) => {
+                let Some(info) = self.closure_info.get(&(e as *const Expr as usize)).cloned() else { return };
+                for (n, mode) in &info.captures {
+                    if !matches!(mode, CapMode::Move) || self.ref_params.contains(n) {
+                        bad(self, n);
+                        return;
+                    }
+                }
+            }
+            Expr::Ident(n) => {
+                if self.by_ref_closures.contains(n.as_str()) {
+                    let src = self.lookup(n).and_then(|b| b.borrow_sources.first().cloned()).unwrap_or_else(|| n.clone());
+                    bad(self, &src);
+                }
+            }
+            _ => {}
         }
     }
 

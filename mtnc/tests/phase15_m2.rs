@@ -69,8 +69,8 @@ fn native_out(src: &Path) -> (String, i32) {
     (String::from_utf8_lossy(&o.stdout).to_string(), o.status.code().unwrap_or(-1))
 }
 
-/// the 16 memory examples that need no scheduler (the other 3 join at M6)
-const NEEDS_M6: &[&str] = &["drop_tasks.mtn", "dyn_arc_send_sync.mtn", "dyn_send_box.mtn"];
+/// the memory examples that are left out (none since M6)
+const NEEDS_M6: &[&str] = &[];
 
 fn memory_examples() -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/memory"))
@@ -89,7 +89,7 @@ fn memory_examples_print_the_same_and_free_everything_on_wasm() {
         return;
     }
     let units = memory_examples();
-    assert_eq!(units.len(), 16, "{units:?}");
+    assert_eq!(units.len(), 19, "{units:?}");
     let failures = std::sync::Mutex::new(Vec::<String>::new());
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|s| {

@@ -732,3 +732,787 @@ extern int __mtn_main(void); /* the generated `main` wrapper (named `__mtn_main`
 #ifndef MTN_NO_START
 __attribute__((export_name("_start"))) int _start(void) { return __mtn_main(); }
 #endif
+
+/* ================================================================================================================
+ * Concurrency on wasm (Phase 15 M6; Document 21 §9.9). The same entry points as `runtime/mtn_rt.c`, single-threaded.
+ *
+ *  - There is one thread. A task is a closure (`K_SYNC`), a coroutine frame (`K_FUTURE`) or an actor mailbox
+ *    (`K_ACTOR`). Ready tasks sit in ONE FIFO queue; a new task is queued behind the ready ones.
+ *  - A task runs when the program BLOCKS (`join`, `recv` on an empty channel, `send` on a full one, `select`, a lock
+ *    that is taken, `sleepMs`/`yieldNow`), when `main` returns (`__mtn_rt_shutdown` waits for every task and
+ *    mailbox) or when another task suspends. A blocking operation of synchronous code RUNS OTHER READY TASKS ON THE
+ *    CURRENT STACK until its condition holds ("help while waiting", rule 2).
+ *  - If the condition is false, no task is ready and no timer is pending, the program ends with `panic`
+ *    "deadlock: no task can make progress" and exit code 101 (rule 3; native would hang). A timer is waited for with
+ *    `nowMs` while other tasks run (rule 4).
+ *  - Because a helped task sits ABOVE the blocked frame on the one stack, it cannot let that frame continue before it
+ *    returns itself. A helped task that blocks on something only the frame below can provide (for example a full
+ *    bounded channel that the frame below drains after it resumes) therefore ends in the deadlock panic. That is
+ *    the documented limit of the single-stack design (PROGRESS register 205); async tasks (`await`) do not have it
+ *    because they suspend instead of blocking.
+ *  - Every allocation goes through `__mtn_alloc`/`__mtn_dealloc`, and everything is freed by `__mtn_rt_shutdown`
+ *    or when the last handle goes away, so `liveBytes()` is 0 at the end.
+ * ============================================================================================================== */
+
+typedef void (*thunk_fn)(void *code, void *env, void *out);
+typedef void (*drop_fn)(void *slot);
+typedef int (*poll_fn)(void *hdl);
+typedef void (*take_fn)(void *hdl, void *out);
+typedef void (*destroy_fn)(void *hdl);
+typedef void (*dispatch_fn)(void *state, void *msg);
+
+enum { K_SYNC = 0, K_FUTURE = 1, K_ACTOR = 3 };
+#define ACTOR_BATCH 64
+enum { S_QUEUED = 0, S_RUNNING = 1, S_NOTIFIED = 2, S_IDLE = 3 };
+
+struct Chan;
+typedef struct Task {
+    int kind;
+    thunk_fn thunk;
+    void *code, *env;
+    void *hdl;
+    poll_fn poll;
+    take_fn take;
+    destroy_fn destroy;
+    void *res;
+    usize res_size;
+    drop_fn res_drop;
+    int done;
+    int handle_alive;
+    int state;
+    int yielded;
+    struct Task *waiters;
+    struct Task *wait_next;
+    struct Task *waiting_on;
+    struct Chan *chan_wait;
+    struct Task *chan_next;
+    struct Task *next, *prev;
+} Task;
+
+typedef struct Msg {
+    struct Msg *next;
+    u64 pad; /* the payload starts 16 bytes after the node */
+} Msg;
+
+typedef struct Actor {
+    Task task;
+    void *state;
+    usize state_size;
+    dispatch_fn dispatch;
+    drop_fn drop_state;
+    usize msg_size;
+    Msg *head, *tail;
+    int scheduled;
+    struct Actor *all_next;
+} Actor;
+
+typedef struct {
+    u64 when;
+    Task *t;
+} TimerEnt;
+
+static Task *g_qhead, *g_qtail; /* ready queue */
+static long g_pending;          /* tasks not yet finished (queued, running or waiting) */
+static Task *t_cur;             /* the future task being polled right now */
+static Actor *g_actors;
+static TimerEnt *g_heap;
+static usize g_nheap, g_capheap;
+
+static void *rt_alloc(usize n) {
+    void *p = __mtn_alloc(n ? n : 1, 16);
+    memset(p, 0, n ? n : 1);
+    return p;
+}
+static void rt_free(void *p, usize n) { __mtn_dealloc(p, n ? n : 1, 16); }
+
+static __attribute__((noreturn)) void rt_panic(const char *msg) {
+    write(2, "thread 'main' panicked: ", 24);
+    usize n = 0;
+    while (msg[n]) n++;
+    write(2, msg, n);
+    write(2, "\n", 1);
+    exit(101);
+}
+
+static u64 now_ns(void) { return (u64)(mtn_host_now_ms() * 1000000.0); }
+
+static void q_push_back(Task *t) {
+    t->next = 0;
+    t->prev = g_qtail;
+    if (g_qtail) g_qtail->next = t; else g_qhead = t;
+    g_qtail = t;
+}
+static void q_push_front(Task *t) {
+    t->prev = 0;
+    t->next = g_qhead;
+    if (g_qhead) g_qhead->prev = t; else g_qtail = t;
+    g_qhead = t;
+}
+static void q_remove(Task *t) {
+    if (t->prev) t->prev->next = t->next; else g_qhead = t->next;
+    if (t->next) t->next->prev = t->prev; else g_qtail = t->prev;
+    t->next = t->prev = 0;
+}
+
+static void enqueue(Task *t, int front) {
+    t->state = S_QUEUED;
+    if (front) q_push_front(t); else q_push_back(t);
+}
+
+static void task_free(Task *t) {
+    rt_free(t->res, t->res_size);
+    rt_free(t, sizeof(Task));
+}
+
+static void wake(Task *t) {
+    if (t->done) return;
+    if (t->state == S_RUNNING) t->state = S_NOTIFIED;
+    else if (t->state == S_IDLE) enqueue(t, 0);
+}
+
+static int finish(Task *t) {
+    t->done = 1;
+    g_pending--;
+    for (Task *w = t->waiters; w;) {
+        Task *n = w->wait_next;
+        w->waiting_on = 0;
+        w->wait_next = 0;
+        wake(w);
+        w = n;
+    }
+    t->waiters = 0;
+    return !t->handle_alive;
+}
+
+/* ---- timers (min-heap) ---- */
+static void heap_push(u64 when, Task *t) {
+    if (g_nheap == g_capheap) {
+        usize nc = g_capheap ? g_capheap * 2 : 64;
+        TimerEnt *nh = rt_alloc(nc * sizeof(TimerEnt));
+        if (g_heap) {
+            memcpy(nh, g_heap, g_nheap * sizeof(TimerEnt));
+            rt_free(g_heap, g_capheap * sizeof(TimerEnt));
+        }
+        g_heap = nh;
+        g_capheap = nc;
+    }
+    usize i = g_nheap++;
+    while (i > 0 && g_heap[(i - 1) / 2].when > when) {
+        g_heap[i] = g_heap[(i - 1) / 2];
+        i = (i - 1) / 2;
+    }
+    g_heap[i].when = when;
+    g_heap[i].t = t;
+}
+static TimerEnt heap_pop(void) {
+    TimerEnt top = g_heap[0];
+    TimerEnt last = g_heap[--g_nheap];
+    usize i = 0;
+    for (;;) {
+        usize c = 2 * i + 1;
+        if (c >= g_nheap) break;
+        if (c + 1 < g_nheap && g_heap[c + 1].when < g_heap[c].when) c++;
+        if (g_heap[c].when >= last.when) break;
+        g_heap[i] = g_heap[c];
+        i = c;
+    }
+    if (g_nheap) g_heap[i] = last;
+    return top;
+}
+/* wakes every task whose deadline has passed; returns how many */
+static int fire_timers(void) {
+    int n = 0;
+    if (!g_nheap) return 0;
+    u64 now = now_ns();
+    while (g_nheap && g_heap[0].when <= now) {
+        TimerEnt e = heap_pop();
+        wake(e.t);
+        n++;
+    }
+    return n;
+}
+
+/* ---- running tasks ---- */
+static void run_actor(Task *t) {
+    Actor *a = (Actor *)t;
+    for (int n = 0; n < ACTOR_BATCH; n++) {
+        Msg *m = a->head;
+        if (!m) {
+            a->scheduled = 0;
+            g_pending--;
+            return;
+        }
+        a->head = m->next;
+        if (!a->head) a->tail = 0;
+        Task *saved = t_cur;
+        t_cur = 0;
+        a->dispatch(a->state, (char *)m + 16); /* the handler owns the message */
+        t_cur = saved;
+        rt_free(m, 16 + a->msg_size);
+    }
+    if (a->head) {
+        enqueue(t, 0);
+    } else {
+        a->scheduled = 0;
+        g_pending--;
+    }
+}
+
+static void run_task(Task *t) {
+    Task *saved = t_cur;
+    t->state = S_RUNNING;
+    if (t->kind == K_ACTOR) {
+        run_actor(t);
+        return;
+    }
+    if (t->kind == K_SYNC) {
+        t_cur = 0;
+        t->thunk(t->code, t->env, t->res);
+        t_cur = saved;
+    } else {
+        t_cur = t;
+        int done = t->poll(t->hdl);
+        t_cur = saved;
+        if (!done) {
+            if (t->state == S_NOTIFIED) {
+                int y = t->yielded;
+                t->yielded = 0;
+                enqueue(t, y);
+            } else {
+                t->state = S_IDLE;
+            }
+            return;
+        }
+        if (t->res_size) t->take(t->hdl, t->res);
+        t->destroy(t->hdl);
+        t->hdl = 0;
+    }
+    if (finish(t)) {
+        if (t->res_drop) t->res_drop(t->res);
+        task_free(t);
+    }
+}
+
+/* runs the first ready task; 0 if none is ready */
+static int run_one(void) {
+    Task *t = g_qhead;
+    if (!t) return 0;
+    q_remove(t);
+    run_task(t);
+    return 1;
+}
+
+/* The one blocking primitive: runs other tasks (and waits for timers) until `ready(arg)` holds. */
+static void block_until(int (*ready)(void *), void *arg) {
+    while (!ready(arg)) {
+        fire_timers();
+        if (run_one()) continue;
+        if (g_nheap) { /* nothing ready: wait for the earliest timer (other tasks cannot run before it) */
+            u64 when = g_heap[0].when;
+            while (now_ns() < when) {}
+            continue;
+        }
+        rt_panic("deadlock: no task can make progress");
+    }
+}
+
+void __mtn_rt_init(void) {}
+
+static Task *task_new(int kind, usize res_size, drop_fn res_drop) {
+    Task *t = rt_alloc(sizeof(Task));
+    t->res = rt_alloc(res_size);
+    t->kind = kind;
+    t->res_size = res_size;
+    t->res_drop = res_drop;
+    t->handle_alive = 1;
+    return t;
+}
+
+static void register_task(Task *t) {
+    g_pending++;
+    enqueue(t, 0);
+}
+
+void *__mtn_rt_spawn(thunk_fn thunk, void *code, void *env, usize res_size, drop_fn res_drop) {
+    Task *t = task_new(K_SYNC, res_size, res_drop);
+    t->thunk = thunk;
+    t->code = code;
+    t->env = env;
+    register_task(t);
+    return t;
+}
+
+static Task *spawn_future_impl(void *hdl, poll_fn poll, take_fn take, destroy_fn destroy, usize res_size, drop_fn res_drop) {
+    Task *t = task_new(K_FUTURE, res_size, res_drop);
+    t->hdl = hdl;
+    t->poll = poll;
+    t->take = take;
+    t->destroy = destroy;
+    register_task(t);
+    return t;
+}
+
+void *__mtn_rt_spawn_future(void *hdl, poll_fn poll, take_fn take, destroy_fn destroy, usize res_size, drop_fn res_drop) {
+    return spawn_future_impl(hdl, poll, take, destroy, res_size, res_drop);
+}
+
+void *__mtn_rt_actor_new(dispatch_fn dispatch, drop_fn drop_state, usize state_size, usize msg_size) {
+    Actor *a = rt_alloc(sizeof(Actor));
+    a->state = rt_alloc(state_size);
+    a->state_size = state_size;
+    a->dispatch = dispatch;
+    a->drop_state = drop_state;
+    a->msg_size = msg_size;
+    a->task.kind = K_ACTOR;
+    a->all_next = g_actors;
+    g_actors = a;
+    return a;
+}
+
+void *__mtn_rt_actor_state(void *actor) { return ((Actor *)actor)->state; }
+
+void __mtn_rt_actor_send(void *actor, void *msg) {
+    Actor *a = actor;
+    Msg *m = rt_alloc(16 + a->msg_size);
+    memcpy((char *)m + 16, msg, a->msg_size);
+    if (a->tail) a->tail->next = m; else a->head = m;
+    a->tail = m;
+    if (!a->scheduled) {
+        a->scheduled = 1;
+        g_pending++;
+        enqueue(&a->task, 0);
+    }
+}
+
+static int join_ready(void *p) { return ((Task *)p)->done; }
+
+void __mtn_rt_join(void *h, void *out) {
+    Task *t = h;
+    if (!t->done && t->state == S_QUEUED && t->kind == K_SYNC) { /* run exactly that task now, as native does */
+        q_remove(t);
+        run_task(t);
+    }
+    block_until(join_ready, t);
+    t->handle_alive = 0;
+    if (t->res_size) memcpy(out, t->res, t->res_size);
+    task_free(t);
+}
+
+int __mtn_rt_await_join(void *h, void *out) {
+    Task *t = h;
+    if (t->done) {
+        t->handle_alive = 0;
+        if (t->res_size) memcpy(out, t->res, t->res_size);
+        task_free(t);
+        return 1;
+    }
+    Task *me = t_cur;
+    if (!me) rt_panic("runtime: `await` outside a task");
+    if (me->waiting_on != t) {
+        me->waiting_on = t;
+        me->wait_next = t->waiters;
+        t->waiters = me;
+    }
+    return 0;
+}
+
+void __mtn_rt_yield(void) {
+    Task *me = t_cur;
+    if (!me) { /* `yieldNow()` in synchronous code: let the other ready tasks run once */
+        int n = 0;
+        for (Task *x = g_qhead; x; x = x->next) n++;
+        while (n-- > 0 && run_one()) {}
+        return;
+    }
+    me->yielded = 1;
+    me->state = S_NOTIFIED;
+}
+
+u64 __mtn_rt_deadline_ns(u64 ms) {
+    u64 now = now_ns();
+    u64 add = ms > (~(u64)0 - now) / 1000000ull ? ~(u64)0 - now : ms * 1000000ull;
+    return now + add;
+}
+
+static int sleep_ready(void *p) {
+    return now_ns() >= *(u64 *)p;
+}
+
+int __mtn_rt_sleep_wait(u64 deadline, unsigned char *registered) {
+    if (now_ns() >= deadline) return 1;
+    if (!*registered) {
+        Task *me = t_cur;
+        if (!me) { /* synchronous `sleepMs`: other tasks run meanwhile, then we wait out the rest */
+            u64 d = deadline;
+            while (!sleep_ready(&d)) {
+                fire_timers();
+                if (!run_one()) {
+                    while (!sleep_ready(&d)) {}
+                }
+            }
+            return 1;
+        }
+        *registered = 1;
+        heap_push(deadline, me);
+    }
+    return 0;
+}
+
+void __mtn_rt_handle_drop(void *h) {
+    Task *t = h;
+    if (!t) return;
+    t->handle_alive = 0;
+    if (t->done) {
+        if (t->res_drop) t->res_drop(t->res);
+        task_free(t);
+    }
+}
+
+void __mtn_rt_block_on(void *hdl, poll_fn poll, take_fn take, destroy_fn destroy, usize res_size, drop_fn res_drop, void *out) {
+    Task *t = spawn_future_impl(hdl, poll, take, destroy, res_size, res_drop);
+    __mtn_rt_join(t, out);
+}
+
+void __mtn_rt_pin_to_core(usize n) { (void)n; }
+
+static int idle_ready(void *p) {
+    (void)p;
+    return g_pending == 0;
+}
+
+void __mtn_rt_shutdown(void) {
+    block_until(idle_ready, 0);
+    while (g_actors) {
+        Actor *a = g_actors;
+        g_actors = a->all_next;
+        if (a->drop_state) a->drop_state(a->state);
+        rt_free(a->state, a->state_size);
+        rt_free(a, sizeof(Actor));
+    }
+    if (g_heap) rt_free(g_heap, g_capheap * sizeof(TimerEnt));
+    g_heap = 0;
+    g_capheap = g_nheap = 0;
+}
+
+/* ---- locks (`[8 x i32]`, all zero = unlocked) ---- */
+typedef struct {
+    u32 next, serving, parked, readers, wparked, pad[3];
+} mtn_lk;
+
+typedef struct { mtn_lk *l; u32 t; } GateWait;
+static int gate_ready(void *p) { GateWait *g = p; return g->l->serving == g->t; }
+static void gate_lock(mtn_lk *l) {
+    GateWait g = {l, l->next++};
+    block_until(gate_ready, &g);
+}
+static int gate_try(mtn_lk *l) {
+    if (l->next != l->serving) return 0;
+    l->next++;
+    return 1;
+}
+static void gate_unlock(mtn_lk *l) { l->serving++; }
+
+void __mtn_lock_mutex_lock(void *p) { gate_lock(p); }
+int __mtn_lock_mutex_trylock(void *p) { return gate_try(p); }
+void __mtn_lock_mutex_unlock(void *p) { gate_unlock(p); }
+
+static int no_readers(void *p) { return ((mtn_lk *)p)->readers == 0; }
+void __mtn_lock_rw_write(void *p) {
+    mtn_lk *l = p;
+    gate_lock(l);
+    block_until(no_readers, l);
+}
+int __mtn_lock_rw_try_write(void *p) {
+    mtn_lk *l = p;
+    if (!gate_try(l)) return 0;
+    if (l->readers != 0) {
+        gate_unlock(l);
+        return 0;
+    }
+    return 1;
+}
+void __mtn_lock_rw_write_unlock(void *p) { gate_unlock(p); }
+void __mtn_lock_rw_read(void *p) {
+    mtn_lk *l = p;
+    gate_lock(l);
+    l->readers++;
+    gate_unlock(l);
+}
+int __mtn_lock_rw_try_read(void *p) {
+    mtn_lk *l = p;
+    if (!gate_try(l)) return 0;
+    l->readers++;
+    gate_unlock(l);
+    return 1;
+}
+void __mtn_lock_rw_read_unlock(void *p) { ((mtn_lk *)p)->readers--; }
+
+static int flag_clear(void *p) { return *(u32 *)p == 0; }
+void __mtn_lock_spin_acquire(void *p) {
+    block_until(flag_clear, p);
+    *(u32 *)p = 1;
+}
+int __mtn_lock_spin_try(void *p) {
+    u32 *f = p;
+    if (*f) return 0;
+    *f = 1;
+    return 1;
+}
+void __mtn_lock_spin_release(void *p) { *(u32 *)p = 0; }
+
+/* ---- channels ---- */
+struct SelReg;
+typedef struct SelReg {
+    struct Chan *c;
+    Task *task;
+    void *w; /* unused on wasm (a synchronous select polls); kept so that the slot size matches the compiler's frame */
+    struct SelReg *next;
+} SelReg;
+
+typedef struct Chan {
+    usize esize, ealign, stride, lim;
+    drop_fn drop;
+    int bounded;
+    unsigned char *buf;
+    usize cap_cells, bufbytes, head, count;
+    int senders, receivers, refs;
+    Task *rq, *sq;
+    SelReg *rsel;
+} Chan;
+
+static usize ch_align_up(usize v, usize a) { return (v + a - 1) / a * a; }
+
+void *__mtn_chan_new(u64 esize_, u64 ealign_, drop_fn drop, u64 cap_) {
+    usize esize = (usize)esize_, ealign = (usize)ealign_, cap = (usize)cap_;
+    Chan *c = rt_alloc(sizeof(Chan));
+    if (ealign < 1) ealign = 1;
+    c->esize = esize;
+    c->ealign = ealign;
+    c->stride = ch_align_up(esize ? esize : 1, ealign);
+    c->drop = drop;
+    c->bounded = cap != 0;
+    c->lim = cap;
+    c->senders = c->receivers = 1;
+    c->refs = 2;
+    return c;
+}
+
+static unsigned char *ch_cell(Chan *c, usize i) { return c->buf + ((c->head + i) % c->cap_cells) * c->stride; }
+
+static int ch_push(Chan *c, const void *val) {
+    if (c->bounded && c->count >= c->lim) return 0;
+    if (c->count == c->cap_cells) { /* grow (a bounded channel allocates all `lim` cells once) */
+        usize nc = c->bounded ? c->lim : (c->cap_cells ? c->cap_cells * 2 : 8);
+        usize align = c->ealign > 16 ? c->ealign : 16;
+        usize nbytes = nc * c->stride;
+        unsigned char *nb = __mtn_alloc(nbytes, align);
+        for (usize i = 0; i < c->count; i++) memcpy(nb + i * c->stride, ch_cell(c, i), c->stride);
+        if (c->buf) __mtn_dealloc(c->buf, c->bufbytes, align);
+        c->buf = nb;
+        c->bufbytes = nbytes;
+        c->cap_cells = nc;
+        c->head = 0;
+    }
+    memcpy(c->buf + ((c->head + c->count) % c->cap_cells) * c->stride, val, c->esize);
+    c->count++;
+    return 1;
+}
+
+static int ch_pop(Chan *c, void *out) {
+    if (c->count == 0) return 0;
+    memcpy(out, ch_cell(c, 0), c->esize);
+    c->head = (c->head + 1) % c->cap_cells;
+    c->count--;
+    return 1;
+}
+
+static void ch_destroy(Chan *c) {
+    for (usize i = 0; i < c->count; i++)
+        if (c->drop) c->drop(ch_cell(c, i));
+    if (c->buf) __mtn_dealloc(c->buf, c->bufbytes, c->ealign > 16 ? c->ealign : 16);
+    rt_free(c, sizeof(Chan));
+}
+static void ch_unref(Chan *c) {
+    if (--c->refs == 0) ch_destroy(c);
+}
+
+static void ch_wake_list(Task **list) {
+    Task *w = *list;
+    *list = 0;
+    while (w) {
+        Task *nx = w->chan_next;
+        w->chan_next = 0;
+        w->chan_wait = 0;
+        wake(w);
+        w = nx;
+    }
+}
+static void ch_notify_recv(Chan *c) {
+    ch_wake_list(&c->rq);
+    for (SelReg *r = c->rsel; r; r = r->next)
+        if (r->task) wake(r->task);
+}
+static void ch_notify_send(Chan *c) { ch_wake_list(&c->sq); }
+
+void *__mtn_chan_sender_clone(void *p) {
+    Chan *c = p;
+    c->senders++;
+    c->refs++;
+    return c;
+}
+void *__mtn_chan_receiver_clone(void *p) {
+    Chan *c = p;
+    c->receivers++;
+    c->refs++;
+    return c;
+}
+void __mtn_chan_sender_drop(void *p) {
+    Chan *c = p;
+    if (!c) return;
+    if (--c->senders == 0) ch_notify_recv(c);
+    ch_unref(c);
+}
+void __mtn_chan_receiver_drop(void *p) {
+    Chan *c = p;
+    if (!c) return;
+    if (--c->receivers == 0) ch_notify_send(c);
+    ch_unref(c);
+}
+
+static int ch_can_send(void *p) { Chan *c = p; return c->receivers == 0 || !c->bounded || c->count < c->lim; }
+static int ch_can_recv(void *p) { Chan *c = p; return c->count > 0 || c->senders == 0; }
+
+int __mtn_chan_send(void *p, void *val) {
+    Chan *c = p;
+    for (;;) {
+        if (c->receivers == 0) return 1;
+        if (ch_push(c, val)) {
+            ch_notify_recv(c);
+            return 0;
+        }
+        block_until(ch_can_send, c);
+    }
+}
+int __mtn_chan_try_send(void *p, void *val) {
+    Chan *c = p;
+    if (c->receivers == 0) return 1;
+    if (!ch_push(c, val)) return 2;
+    ch_notify_recv(c);
+    return 0;
+}
+int __mtn_chan_recv(void *p, void *out) {
+    Chan *c = p;
+    for (;;) {
+        if (ch_pop(c, out)) {
+            ch_notify_send(c);
+            return 1;
+        }
+        if (c->senders == 0) return 0;
+        block_until(ch_can_recv, c);
+    }
+}
+int __mtn_chan_try_recv(void *p, void *out) {
+    Chan *c = p;
+    if (!ch_pop(c, out)) return 0;
+    ch_notify_send(c);
+    return 1;
+}
+
+static void ch_unregister(Chan *c, Task *me, Task **list) {
+    if (me->chan_wait != c) return;
+    for (Task **pp = list; *pp; pp = &(*pp)->chan_next)
+        if (*pp == me) {
+            *pp = me->chan_next;
+            break;
+        }
+    me->chan_next = 0;
+    me->chan_wait = 0;
+}
+
+int __mtn_chan_send_poll(void *p, void *val) {
+    Chan *c = p;
+    Task *me = t_cur;
+    if (!me) rt_panic("runtime: `await` of a channel operation outside a task");
+    ch_unregister(c, me, &c->sq);
+    if (c->receivers == 0) return 1;
+    if (ch_push(c, val)) {
+        ch_notify_recv(c);
+        return 0;
+    }
+    me->chan_wait = c;
+    me->chan_next = c->sq;
+    c->sq = me;
+    return 2;
+}
+
+int __mtn_chan_recv_poll(void *p, void *out) {
+    Chan *c = p;
+    Task *me = t_cur;
+    if (!me) rt_panic("runtime: `await` of a channel operation outside a task");
+    ch_unregister(c, me, &c->rq);
+    if (ch_pop(c, out)) {
+        ch_notify_send(c);
+        return 1;
+    }
+    if (c->senders == 0) return 0;
+    me->chan_wait = c;
+    me->chan_next = c->rq;
+    c->rq = me;
+    return 2;
+}
+
+static int sel_scan(void **chs, int n, void **outs) {
+    for (int i = 0; i < n; i++) {
+        Chan *c = chs[i];
+        if (ch_pop(c, outs[i])) {
+            ch_notify_send(c);
+            return i * 2 + 1;
+        }
+        if (c->senders == 0) return i * 2;
+    }
+    return -1;
+}
+typedef struct { void **chs; int n; } SelWait;
+static int sel_ready(void *p) {
+    SelWait *w = p;
+    for (int i = 0; i < w->n; i++)
+        if (ch_can_recv(w->chs[i])) return 1;
+    return 0;
+}
+int __mtn_chan_select(void **chs, int n, void **outs) {
+    for (;;) {
+        int r = sel_scan(chs, n, outs);
+        if (r >= 0) return r;
+        SelWait w = {chs, n};
+        block_until(sel_ready, &w);
+    }
+}
+
+static void sel_reg(SelReg *r, Chan *c, Task *task) {
+    r->c = c;
+    r->task = task;
+    r->next = c->rsel;
+    c->rsel = r;
+}
+static void sel_unreg(SelReg *r) {
+    Chan *c = r->c;
+    if (!c) return;
+    for (SelReg **pp = &c->rsel; *pp; pp = &(*pp)->next)
+        if (*pp == r) {
+            *pp = r->next;
+            break;
+        }
+    r->c = 0;
+    r->next = 0;
+}
+int __mtn_chan_select_poll(void **chs, int n, void **outs, void *regs_) {
+    SelReg *regs = regs_;
+    Task *me = t_cur;
+    if (!me) rt_panic("runtime: `await` of a channel operation outside a task");
+    for (int i = 0; i < n; i++) sel_unreg(&regs[i]);
+    int r = sel_scan(chs, n, outs);
+    if (r >= 0) return r;
+    for (int i = 0; i < n; i++) sel_reg(&regs[i], chs[i], me);
+    return -1;
+}
+usize __mtn_sel_reg_size(void) { return sizeof(SelReg); }

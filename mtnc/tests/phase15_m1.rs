@@ -488,9 +488,8 @@ fn main() {
 // the examples
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Programs that need the M6 runtime (tasks, channels, locks, actors, async) or OS threads; they join the
-/// equality set at M6 (or never, for `spawnOS`: Phase 22).
-const NEEDS_M6: &[&str] = &["memory/drop_tasks.mtn", "memory/dyn_arc_send_sync.mtn", "memory/dyn_send_box.mtn", "packages/concurrent_pipeline"];
+/// The one package that needs OS threads (`thread::spawnOS`, Phase 22); everything else runs on wasm since M6.
+const NEEDS_M6: &[&str] = &["packages/concurrent_pipeline"];
 
 /// Runs every unit on both targets (4 at a time) and returns the descriptions of the ones that differ.
 fn differing_units(units: &[PathBuf]) -> Vec<String> {
@@ -572,10 +571,6 @@ fn the_concurrency_examples_that_need_no_scheduler_match_too() {
 fn programs_that_need_the_scheduler_get_one_clear_message_not_a_linker_error() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/concurrency");
     for (file, needle) in [
-        ("spawn_join_basics.mtn", "uses tasks which the wasm target gets in Phase 15 milestone M6"),
-        ("channel_close.mtn", "uses channels which the wasm target gets in Phase 15 milestone M6"),
-        ("actor_counter.mtn", "uses actors which the wasm target gets in Phase 15 milestone M6"),
-        ("rwlock_readers_writer.mtn", "tasks, locks which the wasm target gets in Phase 15 milestone M6"),
         ("os_threads.mtn", "`thread::spawnOS` needs OS threads, which the wasm target does not have (planned with `--threads`, Phase 22)"),
     ] {
         let d = common::TempDir::new("p15m1gate");

@@ -42,7 +42,7 @@ pub fn dts(name: &str, iface: &WasmInterface) -> String {
     let cbt = if iface.callbacks.is_empty() {
         ""
     } else {
-        "/** A Mountain closure that was given to a JavaScript function: call it, and call `.free()` (or use `using`) when done; a wrapper that is garbage collected without `.free()` is freed on a best-effort basis. A closure that borrows its environment (written without `move`) is valid only while the import call runs: call it then, not later. */\nexport type MountainClosure<F extends (...args: any[]) => any> = F & { free(): void; [Symbol.dispose](): void };\n\n"
+        "/** A Mountain closure that was given to a JavaScript function: call it, and call `.free()` (or use `using`) when done; a wrapper that is garbage collected without `.free()` is freed on a best-effort basis. */\nexport type MountainClosure<F extends (...args: any[]) => any> = F & { free(): void; [Symbol.dispose](): void };\n\n"
     };
     let reflib = if iface.callbacks.is_empty() { "" } else { "/// <reference lib=\"esnext.disposable\" />\n" };
     GLUE_DTS.replace("@REFLIB@", reflib).replace("@CBTYPES@", cbt).replace("@DECLS@", &decls).replace("@IMPORTTYPES@", &imports_dts(iface)).replace("@RUN@", run).replace("@EXPORTS@", &members).replace("@NAME@", name)
