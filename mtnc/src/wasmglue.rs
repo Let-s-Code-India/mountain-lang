@@ -4,6 +4,7 @@
 
 use crate::codegen::boundary::ts_type;
 use crate::codegen::export::elem_size;
+use crate::codegen::export::ImportRole;
 use crate::codegen::{bkind_of, BKind, ExportSig, ImportSig, WasmInterface, BT};
 use crate::types::Ty;
 
@@ -13,7 +14,8 @@ pub fn js(name: &str, iface: &WasmInterface) -> String {
     for e in &iface.exports {
         exports.push_str(&export_js(e));
     }
-    let run = if iface.has_main { RUN_JS } else { "" };
+    let run = if !iface.has_main { "" } else if iface.uses_async { RUN_ASYNC_JS } else { RUN_JS };
+    let asyncs = if iface.uses_async { ASYNC_JS } else { "" };
     let mut props: Vec<String> = vec!["memory".into(), "liveBytes".into()];
     if iface.has_main {
         props.push("run".into());
@@ -28,7 +30,7 @@ pub fn js(name: &str, iface: &WasmInterface) -> String {
         imps.push_str(&import_js(i));
     }
     let sigs = format!("const SIGS = [{}];\n", iface.callbacks.join(",\n  "));
-    GLUE_JS.replace("@SIGS@", &sigs).replace("@IMPORTS@", &imps).replace("@RUN@", run).replace("@EXPORTS@", &exports).replace("@RETURN@", &ret).replace("@MAIN@", main_block).replace("@NAME@", name)
+    GLUE_JS.replace("@SIGS@", &sigs).replace("@ASYNC@", asyncs).replace("@IMPORTS@", &imps).replace("@RUN@", run).replace("@EXPORTS@", &exports).replace("@RETURN@", &ret).replace("@MAIN@", main_block).replace("@NAME@", name)
 }
 
 /// `<name>.d.ts`.
@@ -124,7 +126,11 @@ fn export_js(e: &ExportSig) -> String {
     if !e.ret_desc.is_empty() {
         s.push_str(&format!("  const __r_{id} = {};\n", e.ret_desc));
     }
-    s.push_str(&format!("  const __e_{id} = ({}) => {{\n    gate();\n", pnames.join(", ")));
+    if e.is_async {
+        s.push_str(&format!("  const __e_{id} = ({}) => new Promise((resolve, reject) => {{\n    gate();\n", pnames.join(", ")));
+    } else {
+        s.push_str(&format!("  const __e_{id} = ({}) => {{\n    gate();\n", pnames.join(", ")));
+    }
     // 1. validation and encoding (no call into wasm yet, so a bad argument never leaves the instance half-used)
     let mut wasm_args: Vec<String> = Vec::new();
     let mut allocs: Vec<String> = Vec::new();
@@ -166,6 +172,19 @@ fn export_js(e: &ExportSig) -> String {
             }
             BKind::Unit => {}
         }
+    }
+    if e.is_async {
+        // 2. register the call, enter wasm; the result arrives through `mtn_host.settle(id, ptr)` when the task ends
+        s.push_str("    const callId = nextCallId++;\n");
+        s.push_str(&format!("    calls.set(callId, {{ reject, done: (ptr) => {{\n      try {{\n{}      }} catch (err) {{\n        reject(err);\n      }}\n    }} }});\n", async_done_js(e, &id)));
+        s.push_str("    try {\n      enter(() => {\n");
+        for a in &allocs {
+            s.push_str(&format!("  {}", a.replace("\n      ", "\n        ")));
+        }
+        let call_args = wasm_args.join(", ");
+        let sep = if call_args.is_empty() { "" } else { ", " };
+        s.push_str(&format!("        ex.{}(callId{sep}{call_args});\n      }});\n    }} catch (err) {{\n      failAll(err);\n    }}\n  }});\n", e.name_ref()));
+        return s;
     }
     // 2. the call
     let is_res_ret = matches!(e.ret.bt, BT::Res(..));
@@ -221,9 +240,50 @@ fn export_js(e: &ExportSig) -> String {
     s
 }
 
+/// The body of `done(ptr)` of an `export async fn`: reads the result the task left at `ptr` (the layout the wasm side
+/// wrote: the words/image of a synchronous export, or the plain value in its wasm representation), gives the buffer
+/// back and settles the promise.
+fn async_done_js(e: &ExportSig, id: &str) -> String {
+    let rk = bkind_of(&e.ret);
+    let mut s = String::new();
+    s.push_str("        calls.delete(callId);\n");
+    match &rk {
+        BKind::Unit => s.push_str("        resolve(undefined);\n"),
+        BKind::Str | BKind::Arr { .. } => {
+            let (esize, decode, empty) = match &rk {
+                BKind::Str => (1, "DEC.decode(new Uint8Array(memory.buffer, p, l))".to_string(), "\"\"".to_string()),
+                BKind::Arr { elem, .. } => (elem_size(elem), format!("copyOut({}, p, l)", typed_array(elem)), format!("new {}(0)", typed_array(elem))),
+                _ => unreachable!(),
+            };
+            s.push_str(&format!("        const w = new Uint32Array(memory.buffer, ptr, 3);\n        const p = w[0], l = w[1], cap = w[2];\n        const value = l ? {decode} : {empty};\n        if (p) dealloc(p, cap * {esize}, {esize});\n        dealloc(ptr, 16, 4);\n        resolve(value);\n"));
+        }
+        BKind::Rich | BKind::Int128 { .. } => {
+            if matches!(e.ret.bt, BT::Res(..)) {
+                s.push_str(&format!("        const r = takeResult(__r_{id}, ptr);\n        if (r.isErr) reject(new MountainError(r.value)); else resolve(r.value);\n"));
+            } else {
+                s.push_str(&format!("        const value = dec(__r_{id}, ptr, true);\n        dealloc(ptr, Math.max(__r_{id}.s, 1), __r_{id}.a);\n        resolve(value);\n"));
+            }
+        }
+        plain => {
+            let rd = match plain {
+                BKind::Bool => "dv().getInt32(ptr, true) !== 0".to_string(),
+                BKind::Char => "dv().getUint32(ptr, true)".to_string(),
+                BKind::Int32 { bits: 32, signed: false } => "dv().getUint32(ptr, true)".to_string(),
+                BKind::Int32 { .. } => "dv().getInt32(ptr, true)".to_string(),
+                BKind::Int64 { signed: true } => "dv().getBigInt64(ptr, true)".to_string(),
+                BKind::Int64 { signed: false } => "dv().getBigUint64(ptr, true)".to_string(),
+                BKind::F32 => "dv().getFloat32(ptr, true)".to_string(),
+                _ => "dv().getFloat64(ptr, true)".to_string(),
+            };
+            s.push_str(&format!("        const value = {rd};\n        dealloc(ptr, 16, 8);\n        resolve(value);\n"));
+        }
+    }
+    s
+}
+
 /// The JavaScript that registers one `import "js"` function in the import object (Document 21 §9.5a, §9.12 item 10).
 fn import_js(i: &ImportSig) -> String {
-    let who = js_str(&format!("import {}.{}: the result", i.namespace, i.name));
+    let who = js_str(&format!("import {}.{}: the result", i.namespace, i.js_name));
     let mut wparams: Vec<String> = Vec::new();
     let mut jargs: Vec<String> = Vec::new();
     let rk = bkind_of(&i.ret);
@@ -283,14 +343,38 @@ fn import_js(i: &ImportSig) -> String {
     let mut s = String::new();
     let ns = js_str(&i.namespace);
     let nm = js_str(&i.name);
-    s.push_str(&format!("  const __f = resolveImport(imports, {ns}, {nm});\n"));
+    let jn = js_str(&i.js_name);
+    if i.role != ImportRole::Finish {
+        s.push_str(&format!("  const __f = resolveImport(imports, {ns}, {jn});\n"));
+    }
     if !i.ret_desc.is_empty() {
         s.push_str(&format!("  const __r = {};\n", i.ret_desc));
     }
+    let rejection = if i.role == ImportRole::Finish { ", \"rejection\"" } else { "" };
     s.push_str(&format!("  (importObject[{ns}] ||= {{}})[{nm}] = ({}) => importCall(() => {{\n", wparams.join(", ")));
-    s.push_str(&pre);
     let is_res = matches!(i.ret.bt, BT::Res(..));
-    if is_res {
+    if i.role == ImportRole::Start {
+        // calls the JS function now and keeps its promise; `settled` re-enters the runtime (`__mtn_resolve`/`__mtn_reject`)
+        s.push_str(&pre);
+        s.push_str(&format!(
+            "    let p;\n    try {{ p = Promise.resolve(__f({})); }} catch (e) {{ p = Promise.reject(e); }}\n    const id = freeReqIds.length ? freeReqIds.pop() : nextReqId++;\n    const rq = {{ ok: false, v: undefined }};\n    reqs.set(id, rq);\n    p.then(\n      (v) => {{ rq.ok = true; rq.v = v; asyncEntry(() => ex.__mtn_resolve(id)); }},\n      (e) => {{ rq.v = e; asyncEntry(() => ex.__mtn_reject(id)); }}\n    );\n    return id;\n  }});\n",
+            jargs.join(", ")
+        ));
+        return format!("  {{\n{}  }}\n", s);
+    }
+    if i.role == ImportRole::Finish {
+        s.push_str("    const id = p0 >>> 0;\n    const rq = reqs.get(id);\n    reqs.delete(id);\n    freeReqIds.push(id);\n");
+        if is_res {
+            s.push_str("    let r, isErr = false;\n    if (rq.ok) r = rq.v; else if (rq.v instanceof MountainError) { isErr = true; r = rq.v.error; } else throw rq.v;\n");
+        } else {
+            s.push_str("    if (!rq.ok) throw rq.v;\n    const r = rq.v;\n");
+        }
+    } else {
+        s.push_str(&pre);
+    }
+    if i.role == ImportRole::Finish {
+        // the declared parameter of the finish import is the id only
+    } else if is_res {
         // a thrown `MountainError` is `Err`; anything else is a panic (importCall)
         s.push_str(&format!("    let r, isErr = false;\n    try {{ r = __f({}); }} catch (e) {{ if (e instanceof MountainError) {{ isErr = true; r = e.error; }} else throw e; }}\n", jargs.join(", ")));
     } else {
@@ -323,7 +407,7 @@ fn import_js(i: &ImportSig) -> String {
             }
         }
     }
-    s.push_str("  });\n");
+    s.push_str(&format!("  }}{rejection});\n"));
     // each import gets its own `__f`: wrap in a block
     format!("  {{\n{}  }}\n", s)
 }
@@ -342,10 +426,16 @@ fn imports_dts(iface: &WasmInterface) -> String {
     for (key, list) in groups {
         let k = if key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') { key.clone() } else { js_str(&key) };
         s.push_str(&format!("  /** host functions of `import \"{}\"`; each is looked up here first, then on `globalThis{}` */\n  {k}?: {{\n", if key == "js" { "js".to_string() } else { format!("js:{key}") }, if key == "js" { String::new() } else { format!(".{key}") }));
-        for i in list {
+        for i in &list {
+            if i.role == ImportRole::Finish {
+                continue; // the second half of an `import "js" async fn`: described with the first
+            }
             let ps: Vec<String> = i.params.iter().map(|(n, t)| format!("{}: {}", param_name(n), ts_type(t, false))).collect();
-            let ret = if matches!(i.ret.bt, BT::Res(..)) { format!("{} /* or throw a MountainError for Err */", ts_type(&i.ret, true)) } else { ts_type(&i.ret, true) };
-            s.push_str(&format!("    {}?: ({}) => {};\n", i.name, ps.join(", "), ret));
+            let result = if i.role == ImportRole::Start { list.iter().find(|f| f.role == ImportRole::Finish && f.js_name == i.js_name).map(|f| *f).unwrap_or(i) } else { i };
+            let t = ts_type(&result.ret, true);
+            let base = if matches!(result.ret.bt, BT::Res(..)) { format!("{} /* or throw a MountainError for Err */", t) } else { t };
+            let ret = if i.role == ImportRole::Start { format!("Promise<{base}> | {base} /* a rejection with a MountainError is Err */") } else { base };
+            s.push_str(&format!("    {}?: ({}) => {};\n", i.js_name, ps.join(", "), ret));
         }
         s.push_str("  };\n");
     }
@@ -373,6 +463,14 @@ fn export_dts(e: &ExportSig) -> String {
         doc = format!("  /** `export fn {}`; an `Err` is thrown as a `MountainError` whose `.error` is a `{}` */\n", e.name, ts_type(err, false));
     }
     let name = if e.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { e.name.clone() } else { js_str(&e.name) };
+    if e.is_async {
+        let doc = if let BT::Res(_, err) = &e.ret.bt {
+            format!("  /** `export async fn {}`; for `Err` the promise rejects with a `MountainError` whose `.error` is a `{}` */\n", e.name, ts_type(err, false))
+        } else {
+            format!("  /** `export async fn {}` */\n", e.name)
+        };
+        return format!("{doc}  {name}({}): Promise<{}>;\n", ps.join(", "), ts_type(&e.ret, false));
+    }
     format!("{doc}  {name}({}): {};\n", ps.join(", "), ts_type(&e.ret, false))
 }
 
@@ -759,7 +857,7 @@ export async function instantiate(imports = {}) {
     return handles.length - 1;
   };
   const importObject = { mtn_host: host };
-@IMPORTS@  const bytes = await loadBytes(fs);
+@ASYNC@@IMPORTS@  const bytes = await loadBytes(fs);
   const { instance } = await WebAssembly.instantiate(bytes, importObject);
   const ex = instance.exports;
   memory = ex.memory;
@@ -1029,12 +1127,12 @@ export async function instantiate(imports = {}) {
     }
   };
   /** runs the body of an imported function; an exception ends the program with a panic (Document 21 §9.12 item 6) */
-  const importCall = (f) => {
+  const importCall = (f, what = "exception") => {
     try {
       return f();
     } catch (e) {
       if (e instanceof ExitSignal) throw e;
-      const text = "thread 'main' panicked: uncaught JavaScript exception: " + (e instanceof Error ? String(e) : typeof e === "string" ? e : (() => { try { return String(e); } catch (_) { return "(not printable)"; } })()) + "\n";
+      const text = "thread 'main' panicked: uncaught JavaScript " + what + ": " + (e instanceof Error ? String(e) : typeof e === "string" ? e : (() => { try { return String(e); } catch (_) { return "(not printable)"; } })()) + "\n";
       writeErr(text);
       throw new ExitSignal(101);
     }
@@ -1108,5 +1206,89 @@ const RUN_JS: &str = r#"
       running = false;
     }
     return code;
+  }
+"#;
+
+/// State and entry points of `async` across the boundary (Document 21 §9.13); present only when the module uses it.
+const ASYNC_JS: &str = r#"  // ---- `async` across the boundary (Document 21 §9.13)
+  const calls = new Map(); // `export async fn` calls in flight: id -> { reject, done(ptr) }
+  const reqs = new Map(); // promises of `import "js" async fn` calls: id -> { ok, v }
+  const freeReqIds = [];
+  let nextReqId = 1;
+  let nextCallId = 1;
+  let timer = null;
+  let runDone = null; // { resolve, reject } of the pending run()
+  const failAll = (e) => {
+    const cs = [...calls.values()];
+    calls.clear();
+    for (const c of cs) c.reject(e);
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (runDone) {
+      const r = runDone;
+      runDone = null;
+      if (e instanceof MountainPanic) r.resolve(e.code);
+      else if (e instanceof MountainTrap) {
+        put(2, ENC.encode(e.message + "\n"));
+        r.resolve(101);
+      } else r.reject(e);
+    }
+  };
+  /** an entry into the runtime that does not come from an export call: a settled promise or the timer */
+  const asyncEntry = (f) => {
+    if (poisoned !== null) return;
+    try {
+      enter(f);
+    } catch (e) {
+      failAll(e);
+    }
+  };
+  host.armTimer = (ms) => {
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      asyncEntry(() => ex.__mtn_resolve(0));
+    }, Math.ceil(ms));
+  };
+  host.settle = (id, ptr) => {
+    if (id === 0) {
+      // the end of the program: `ptr` is the exit code
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (runDone) {
+        const r = runDone;
+        runDone = null;
+        r.resolve(ptr);
+      }
+      return;
+    }
+    const c = calls.get(id);
+    if (c) c.done(ptr);
+  };
+"#;
+
+const RUN_ASYNC_JS: &str = r#"
+  let running = false;
+  async function run() {
+    gate();
+    if (running || depth > 0) throw new Error("run() cannot be called while the program or an exported function is running (for example from an imported function)");
+    running = true;
+    try {
+      const done = new Promise((resolve, reject) => {
+        runDone = { resolve, reject };
+      });
+      try {
+        enter(() => ex._start());
+      } catch (e) {
+        failAll(e);
+      }
+      return await done;
+    } finally {
+      running = false;
+    }
   }
 "#;

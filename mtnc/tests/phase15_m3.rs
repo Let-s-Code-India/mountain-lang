@@ -398,9 +398,7 @@ fn boundary_types_of_later_milestones_give_one_clear_message() {
     if !wasm_ready() {
         return;
     }
-    let cases: &[(&str, &str, &str)] = &[
-        ("export async fn f(a: i32) -> i32 { return a; }\nfn main() {}\n", "`async` exports", "milestone M7"),
-    ];
+    let cases: &[(&str, &str, &str)] = &[];
 
     for reserved in ["memory", "run", "liveBytes", "_start", "__mtn_alloc"] {
         let d = common::TempDir::new("p15m3res");

@@ -2314,6 +2314,12 @@ impl TypeChecker {
         }
         // Phase 12 M4 (Doc 12 §11.4): an `async fn`'s frame outlives the call (generator rules for
         // parameters); `?`, `throw` and `return value;` are allowed and use the declared type.
+        if f.is_async && f.body.as_ref().map_or(false, crate::generator::block_has_yield) && matches!(&f.return_type, Some(Type::Named(n, _)) if n == "Generator") {
+            self.errors.push(TypeError {
+                message: format!("`async` generators are not supported: `async fn {}` yields; use a generator function (`fn ... -> Generator<T>`) or an `async fn` that returns one value (Document 21 §9.13 item 6, Document 12 §11.4)", f.name),
+                context: f.name.clone(),
+            });
+        }
         if f.is_async {
             for p in &f.params {
                 let what = if p.name == "self" { "`self`".to_string() } else { format!("parameter `{}`", p.name) };
@@ -3237,10 +3243,11 @@ impl TypeChecker {
                 }
                 if let Expr::Ident(name) = callee.as_ref() {
                     match name.as_str() {
-                        "__await_yield" | "__await_sleep" if self.cur_async_fn.is_some() && !self.functions.contains_key(name.as_str()) => {
-                            if name == "__await_sleep" {
+                        "__await_yield" | "__await_sleep" | "__await_host" if self.cur_async_fn.is_some() && !self.functions.contains_key(name.as_str()) => {
+                            if name == "__await_sleep" || name == "__await_host" {
+                                let want = if name == "__await_host" { Ty::U32 } else { Ty::U64 };
                                 for a in args {
-                                    self.check_expr(&a.value, Some(&Ty::U64), env, ctx);
+                                    self.check_expr(&a.value, Some(&want), env, ctx);
                                 }
                             }
                             return Ty::Unit;

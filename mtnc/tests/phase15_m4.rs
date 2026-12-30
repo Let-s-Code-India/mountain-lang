@@ -365,14 +365,12 @@ fn build_err(src: &str, dir: &Path, name: &str) -> String {
 }
 
 #[test]
-fn imports_that_this_milestone_cannot_do_say_which_milestone_does() {
+fn import_declaration_errors_are_clear() {
     if !wasm_ready() {
         return;
     }
     let d = common::TempDir::new("p15m4err");
     let wrap = |decl: &str, call: &str| format!("#target(wasm) {{ {decl} }}\nfn main() {{ #target(wasm) {{ {call} }} }}\n");
-    let e = build_err(&wrap("import \"js\" async fn f(a: i32) -> i32;", "let t = 1;"), &d.path, "c");
-    assert!(e.contains("`import \"js\" async fn f`") && e.contains("milestone M7"), "{e}");
     let e = build_err(&wrap("import \"js:stdout\" fn f(a: i32);", "f(1);"), &d.path, "d");
     assert!(e.contains("the namespace `stdout` is reserved"), "{e}");
     // the same host function declared twice with different types

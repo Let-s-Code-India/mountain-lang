@@ -3044,6 +3044,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                         "__actor_new" => return self.gen_actor_new(args),
                         "__await_yield" if self.async_item.is_some() => return self.gen_await_yield(),
                         "__await_sleep" if self.async_item.is_some() => return self.gen_await_sleep(&args[0].value),
+                        "__await_host" if self.async_item.is_some() => return self.gen_await_host(&args[0].value),
                         "assert" => return self.gen_assert(args),
                         "ensure" => return self.gen_ensure(whole, args),
                         "print" | "println" | "eprint" | "eprintln" => return self.gen_print(name, args),

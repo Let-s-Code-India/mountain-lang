@@ -561,6 +561,8 @@ fn build_wasm_in(unit: Unit, dir: &Path, name: &str, opts: &Options, clang: &str
         .args(["--target=wasm32-unknown-unknown", "-c", "-nostdlib", "-ffreestanding", "-fno-builtin", "-O2", "-Wall", "-Wextra", "-Werror"])
         // a library (no `main`) has no `_start` export: it is not one of the documented extra exports (Doc 21 §9.6)
         .args(if iface.has_main { &[][..] } else { &["-DMTN_NO_START"][..] })
+        // `async` across the boundary: the host imports `armTimer`/`settle` and the exports `__mtn_resolve`/`__mtn_reject`
+        .args(if iface.uses_async { &["-DMTN_ASYNC"][..] } else { &[][..] })
         .arg(&rt)
         .arg("-o")
         .arg(&rt_obj)

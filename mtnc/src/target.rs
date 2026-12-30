@@ -152,9 +152,51 @@ fn items_in(items: Vec<Item>, cx: &mut Ctx) -> Vec<Item> {
             continue;
         }
         item_bodies(&mut it, cx);
-        out.push(it);
+        if matches!(&it.kind, ItemKind::Fn(f) if f.js_import.is_some() && f.is_async) {
+            out.extend(expand_async_import(it));
+        } else {
+            out.push(it);
+        }
     }
     out
+}
+
+/// `import "js" async fn g(a: A) -> T;` (Document 21 §9.13 item 2) becomes three ordinary items:
+/// two synchronous host imports and the `async fn g` that uses them,
+/// ```text
+/// import "js" fn __js_start_g(a: A) -> u32;      // the glue calls the JS function and keeps its promise under an id
+/// import "js" fn __js_finish_g(id: u32) -> T;    // the glue hands over the settled value (or the rejection)
+/// async fn g(a: A) -> T { let id = __js_start_g(a); __await_host(id); return __js_finish_g(id); }
+/// ```
+/// so `g(..)` is a `Future<T>` that suspends until `__mtn_resolve`/`__mtn_reject` wakes the task.
+fn expand_async_import(it: Item) -> Vec<Item> {
+    let ItemKind::Fn(f) = &it.kind else { unreachable!() };
+    let names: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
+    let src = format!(
+        "fn __t() {{ let __id = __js_start_{n}({a}); __await_host(__id); return __js_finish_{n}(__id); }}",
+        n = f.name,
+        a = names.join(", ")
+    );
+    let (toks, _) = crate::lexer::tokenize(&src);
+    let (prog, _) = crate::parser::parse_program(toks);
+    let body = match prog.items.into_iter().next().map(|i| i.kind) {
+        Some(ItemKind::Fn(t)) => t.body,
+        _ => None,
+    };
+    let u32t = Type::Primitive("u32".into());
+    let mut start = f.clone();
+    start.is_async = false;
+    start.name = format!("__js_start_{}", f.name);
+    start.return_type = Some(u32t.clone());
+    let mut finish = f.clone();
+    finish.is_async = false;
+    finish.name = format!("__js_finish_{}", f.name);
+    finish.params = vec![Param { ownership: OwnershipMod::None, name: "id".into(), is_variadic: false, ty: u32t, default: None, is_mut: false }];
+    let mut wrapper = f.clone();
+    wrapper.js_import = None;
+    wrapper.body = body;
+    let mk = |kind: FnDecl, vis: Visibility| Item { attrs: Vec::new(), visibility: vis, kind: ItemKind::Fn(kind), span: it.span, module: None };
+    vec![mk(start, Visibility::Private), mk(finish, Visibility::Private), Item { kind: ItemKind::Fn(wrapper), ..it.clone() }]
 }
 
 /// `import "js"` position rule inside a dropped block (the block is not otherwise looked at).

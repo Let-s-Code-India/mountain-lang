@@ -30,6 +30,8 @@ pub struct ExportSig {
     /// JS layout descriptors (only for the parameters/result that cross as memory images; empty otherwise)
     pub param_desc: Vec<String>,
     pub ret_desc: String,
+    /// `export async fn`: callable from JS as a `Promise` (Document 21 §9.13 item 1); `ret` is the result `T` of the future
+    pub is_async: bool,
 }
 
 /// One `import "js"` function, as the glue generator needs it.
@@ -37,11 +39,25 @@ pub struct ExportSig {
 pub struct ImportSig {
     /// the namespace as written: `"js"` or `"js:console"`
     pub namespace: String,
+    /// the name of the wasm import (for the two halves of an `import "js" async fn`: `__js_start_g`, `__js_finish_g`)
     pub name: String,
+    /// the name looked up on the JavaScript side (`g` for both halves of an async import)
+    pub js_name: String,
+    pub role: ImportRole,
     pub params: Vec<(String, BNode)>,
     pub ret: BNode,
     pub param_desc: Vec<String>,
     pub ret_desc: String,
+}
+
+/// Which part of an `import "js"` a wasm import is (`import "js" async fn g` is split by `target.rs`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ImportRole {
+    Plain,
+    /// `__js_start_g(args) -> u32`: calls the JS function and keeps its promise under the returned id
+    Start,
+    /// `__js_finish_g(id) -> T`: converts the settled value (or the rejection) of request `id`
+    Finish,
 }
 
 /// What the glue needs to know about a module.
@@ -55,6 +71,11 @@ pub struct WasmInterface {
     pub decls: Vec<(String, String)>,
     /// JS literals of the callback signatures (`{t, r}`), indexed by `sig`
     pub callbacks: Vec<String>,
+    /// the module uses `async` across the boundary (an `export async fn` or an `import "js" async fn`): it has the
+    /// extra exports `__mtn_resolve`/`__mtn_reject` and the host imports `armTimer`/`settle` (Document 21 §9.13)
+    pub uses_async: bool,
+    /// `fn main` is `async` (the glue's `run()` then waits for the end of the program through `settle`)
+    pub async_main: bool,
 }
 
 /// How a boundary type crosses the boundary.
@@ -127,7 +148,18 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             }
             collect_decls(&s.ret, &mut decls);
         }
-        WasmInterface { exports: self.export_sigs.clone(), imports: self.import_sigs.clone(), has_main: self.fns.contains_key("main"), decls, callbacks: self.cb_sigs.iter().map(|s| s.js.clone()).collect() }
+        WasmInterface { exports: self.export_sigs.clone(), imports: self.import_sigs.clone(), has_main: self.fns.contains_key("main"), decls, callbacks: self.cb_sigs.iter().map(|s| s.js.clone()).collect(), uses_async: self.uses_async_boundary(), async_main: self.async_main_host() }
+    }
+
+    /// `true` when the module has an `export async fn` or an `import "js" async fn`
+    pub fn uses_async_boundary(&self) -> bool {
+        self.export_sigs.iter().any(|e| e.is_async) || self.import_sigs.iter().any(|i| i.role == ImportRole::Start)
+    }
+
+    /// `true` when `fn main` is `async` in a module that uses `async` across the boundary: it then runs as a task and
+    /// the program ends through the host (`settle(0, code)`), because it may await promises of the host.
+    pub fn async_main_host(&self) -> bool {
+        self.uses_async_boundary() && self.fns.get("main").map_or(false, |m| crate::types::future_item(&m.ret).is_some())
     }
 
     /// Classifies the parameters and the result of a boundary function; layouts for the ones that are memory images.
@@ -196,12 +228,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 errors.push(format!("the export name `{}` is reserved (the module and its glue use it: `memory`, `run`, `liveBytes`, `instantiate`, `_start` and names starting with `__mtn_`); rename the function", name));
                 continue;
             }
-            if self.async_fns.contains(key) {
-                errors.push(format!("`export async fn {}`: `async` exports arrive with milestone M7 of Phase 15 (Document 21 §9.13)", name));
-                continue;
-            }
-            if let Some((nodes, rn, descs, rd)) = self.classify_sig("`export`", &format!("`export fn {}`", name), &params, &ret, &mut errors) {
-                self.export_sigs.push(ExportSig { name: name.clone(), params: nodes, ret: rn, param_desc: descs, ret_desc: rd });
+            let is_async = self.async_fns.contains(key);
+            let ret = if is_async { crate::types::future_item(&ret).unwrap_or(ret) } else { ret };
+            let label = if is_async { format!("`export async fn {}`", name) } else { format!("`export fn {}`", name) };
+            if let Some((nodes, rn, descs, rd)) = self.classify_sig("`export`", &label, &params, &ret, &mut errors) {
+                self.export_sigs.push(ExportSig { name: name.clone(), params: nodes, ret: rn, param_desc: descs, ret_desc: rd, is_async });
             }
         }
         if errors.is_empty() {
@@ -216,6 +247,11 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let sigs = self.export_sigs.clone();
         let keys: HashMap<String, String> = self.export_fns.iter().map(|(k, n)| (n.clone(), k.clone())).collect();
         for s in &sigs {
+            if s.is_async {
+                self.export_done_fn(s)?;
+            }
+        }
+        for s in &sigs {
             let key = keys[&s.name].clone();
             self.gen_export_wrapper(&key, s)?;
         }
@@ -229,9 +265,13 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         let ptrt = self.context.ptr_type(AddressSpace::default());
         let callee = self.fns[key].val;
         let rk = bkind_of(&s.ret);
-        let ret_has_out = matches!(rk, BKind::Str | BKind::Arr { .. } | BKind::Rich | BKind::Int128 { .. });
+        // an `export async fn` has the hidden first parameter `id` (the call the glue is waiting for) and no result
+        let ret_has_out = !s.is_async && matches!(rk, BKind::Str | BKind::Arr { .. } | BKind::Rich | BKind::Int128 { .. });
         // ---- the wasm signature
         let mut lls: Vec<BasicMetadataTypeEnum> = Vec::new();
+        if s.is_async {
+            lls.push(i32t.into());
+        }
         if ret_has_out {
             lls.push(ptrt.into());
         }
@@ -258,6 +298,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             kinds.push(k);
         }
         let ft = match &rk {
+            _ if s.is_async => self.context.void_type().fn_type(&lls, false),
             BKind::Unit => self.context.void_type().fn_type(&lls, false),
             BKind::Bool | BKind::Char | BKind::Int32 { .. } => i32t.fn_type(&lls, false),
             BKind::Int64 { .. } => i64t.fn_type(&lls, false),
@@ -277,6 +318,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.dead = false;
         self.position(body_bb);
         let mut idx = 0u32;
+        let call_id = if s.is_async {
+            idx += 1;
+            Some(w.get_nth_param(0).unwrap())
+        } else {
+            None
+        };
         let out = if ret_has_out {
             idx += 1;
             Some(w.get_nth_param(0).unwrap().into_pointer_value())
@@ -369,22 +416,66 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             vals.push(v.into());
         }
         // ---- the call
-        let ret_lt = if is_unit_like(&s.ret.ty) { None } else { Some(self.llty(&s.ret.ty)?) };
-        let (cargs, sret) = self.abi_args(&vals, ret_lt)?;
-        let call = self.builder.build_call(callee, &cargs, "")?;
-        let result = self.abi_result(call, sret, ret_lt)?;
-        // ---- the result
-        match (&rk, result) {
-            (BKind::Unit, _) => {
-                self.builder.build_return(None)?;
+        if s.is_async {
+            // the async function returns its future; it becomes a task, and `done` hands the result to the glue
+            let fut_ty = self.fns[key].ret.clone();
+            let ret_lt = Some(self.llty(&fut_ty)?);
+            let (cargs, sret) = self.abi_args(&vals, ret_lt)?;
+            let call = self.builder.build_call(callee, &cargs, "")?;
+            let Some(hdl) = self.abi_result(call, sret, ret_lt)? else { return Err(CgErr("internal: async export future".into())) };
+            let item = s.ret.ty.clone();
+            let (poll, take, destroy) = (self.fut_poll_fn()?, self.fut_take_fn(&item)?, self.fut_destroy_fn()?);
+            let (size, rdrop) = self.task_result_info(&item)?;
+            let done = self.export_done_fn(s)?;
+            let f = self.get_extern("__mtn_rt_export_async", None, &[ptrt.into(), ptrt.into(), ptrt.into(), ptrt.into(), ut.into(), ptrt.into(), i32t.into(), ptrt.into()], false);
+            self.builder.build_call(
+                f,
+                &[
+                    hdl.into(),
+                    poll.as_global_value().as_pointer_value().into(),
+                    take.as_global_value().as_pointer_value().into(),
+                    destroy.as_global_value().as_pointer_value().into(),
+                    ut.const_int(size, false).into(),
+                    rdrop.into(),
+                    call_id.unwrap().into(),
+                    done.as_global_value().as_pointer_value().into(),
+                ],
+                "",
+            )?;
+            let pump = self.get_extern("__mtn_rt_pump", None, &[], false);
+            self.builder.build_call(pump, &[], "")?;
+            self.builder.build_return(None)?;
+        } else {
+            let ret_lt = if is_unit_like(&s.ret.ty) { None } else { Some(self.llty(&s.ret.ty)?) };
+            let (cargs, sret) = self.abi_args(&vals, ret_lt)?;
+            let call = self.builder.build_call(callee, &cargs, "")?;
+            let result = self.abi_result(call, sret, ret_lt)?;
+            let plain = self.store_export_result(s, &rk, out, result)?;
+            match plain {
+                Some(v) => {
+                    self.builder.build_return(Some(&v))?;
+                }
+                None => {
+                    self.builder.build_return(None)?;
+                }
             }
-            (BKind::Bool, Some(v)) => {
-                let z = self.builder.build_int_z_extend(v.into_int_value(), i32t, "z")?;
-                self.builder.build_return(Some(&z))?;
-            }
-            (BKind::Char, Some(v)) | (BKind::Int64 { .. }, Some(v)) | (BKind::F32, Some(v)) | (BKind::F64, Some(v)) => {
-                self.builder.build_return(Some(&v))?;
-            }
+        }
+        self.alloca_builder.position_at_end(alloca_bb);
+        self.alloca_builder.build_unconditional_branch(body_bb)?;
+        self.cur_fn = None;
+        Ok(())
+    }
+
+    /// Converts the result of an export into what the glue reads: the value to `return` for a plain kind, `None` after
+    /// the words/image were stored through `out` (the glue's buffer) for the other kinds.
+    fn store_export_result(&mut self, s: &ExportSig, rk: &BKind, out: Option<PointerValue<'ctx>>, result: Option<BasicValueEnum<'ctx>>) -> R<Option<BasicValueEnum<'ctx>>> {
+        let i32t = self.context.i32_type();
+        let ut = self.usize_ty();
+        let ptrt = self.context.ptr_type(AddressSpace::default());
+        Ok(match (rk, result) {
+            (BKind::Unit, _) => None,
+            (BKind::Bool, Some(v)) => Some(self.builder.build_int_z_extend(v.into_int_value(), i32t, "z")?.into()),
+            (BKind::Char, Some(v)) | (BKind::Int64 { .. }, Some(v)) | (BKind::F32, Some(v)) | (BKind::F64, Some(v)) => Some(v),
             (BKind::Int32 { bits, signed }, Some(v)) => {
                 let v = v.into_int_value();
                 let r = if *bits < 32 {
@@ -396,13 +487,12 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                 } else {
                     v
                 };
-                self.builder.build_return(Some(&r))?;
+                Some(r.into())
             }
             (BKind::Rich, Some(v)) | (BKind::Int128 { .. }, Some(v)) => {
                 // the glue allocated the image; the value (and its buffers) now belong to the glue
-                let out = out.unwrap();
-                self.builder.build_store(out, v)?;
-                self.builder.build_return(None)?;
+                self.builder.build_store(out.unwrap(), v)?;
+                None
             }
             (BKind::Str, Some(h)) | (BKind::Arr { fixed: None, .. }, Some(h)) => {
                 let out = out.unwrap();
@@ -412,7 +502,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     let slot = unsafe { self.builder.build_in_bounds_gep(ut, out, &[ut.const_int(k as u64, false)], "o")? };
                     self.builder.build_store(slot, e)?;
                 }
-                self.builder.build_return(None)?;
+                None
             }
             (BKind::Arr { elem, fixed: Some(n) }, Some(v)) => {
                 let out = out.unwrap();
@@ -435,14 +525,62 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     let slot = unsafe { self.builder.build_in_bounds_gep(ut, out, &[ut.const_int(k as u64, false)], "o")? };
                     self.builder.build_store(slot, *e)?;
                 }
-                self.builder.build_return(None)?;
+                None
             }
             _ => return Err(CgErr(format!("internal: export `{}` produced no value", s.name))),
+        })
+    }
+
+    /// `void __mtn_export_done_<name>(ptr result, i32 id)` of an `export async fn`: called by the runtime when the task
+    /// ends. It moves the result out of the task's slot, converts it as a synchronous export would (into a buffer it
+    /// allocates, which the glue reads and gives back) and reports it through `mtn_host.settle(id, ptr)`.
+    fn export_done_fn(&mut self, s: &ExportSig) -> R<FunctionValue<'ctx>> {
+        let name = format!("__mtn_export_done_{}", s.name);
+        if let Some(f) = self.module.get_function(&name) {
+            return Ok(f);
         }
+        let i32t = self.context.i32_type();
+        let ut = self.usize_ty();
+        let ptrt = self.context.ptr_type(AddressSpace::default());
+        let rk = bkind_of(&s.ret);
+        let fd = self.module.add_function(&name, self.context.void_type().fn_type(&[ptrt.into(), i32t.into()], false), None);
+        let alloca_bb = self.context.append_basic_block(fd, "entry");
+        let body_bb = self.context.append_basic_block(fd, "body");
+        self.cur_fn = Some(fd);
+        self.cur_key = name.clone();
+        self.cur_sret = None;
+        self.alloca_bb = Some(alloca_bb);
+        self.dead = false;
+        self.position(body_bb);
+        let res = fd.get_nth_param(0).unwrap().into_pointer_value();
+        let id = fd.get_nth_param(1).unwrap().into_int_value();
+        let value = if is_unit_like(&s.ret.ty) { None } else { Some(self.load(res, &s.ret.ty)?) };
+        // the buffer the glue reads: 16 bytes for words and plain values, the image for a memory image
+        let (bytes, align) = match &rk {
+            BKind::Rich | BKind::Int128 { .. } => self.size_align(&s.ret)?,
+            _ => (16, 8),
+        };
+        let buf = if matches!(rk, BKind::Unit) {
+            ptrt.const_null()
+        } else {
+            let (fa, _) = self.alloc_fns();
+            let b = self.builder.build_call(fa, &[ut.const_int(bytes.max(1), false).into(), ut.const_int(align, false).into()], "buf")?;
+            let ValueKind::Basic(b) = b.try_as_basic_value() else { return Err(CgErr("internal: __mtn_alloc result".into())) };
+            b.into_pointer_value()
+        };
+        let plain = self.store_export_result(s, &rk, Some(buf), value)?;
+        if let Some(v) = plain {
+            // a plain value: the glue reads it at `buf` in its wasm representation
+            self.builder.build_store(buf, v)?;
+        }
+        let bufi = self.builder.build_ptr_to_int(buf, i32t, "bufi")?;
+        let settle = self.get_extern("__mtn_host_settle", None, &[i32t.into(), i32t.into()], false);
+        self.builder.build_call(settle, &[id.into(), bufi.into()], "")?;
+        self.builder.build_return(None)?;
         self.alloca_builder.position_at_end(alloca_bb);
         self.alloca_builder.build_unconditional_branch(body_bb)?;
         self.cur_fn = None;
-        Ok(())
+        Ok(fd)
     }
 
     /// Checks every import's types and records its signature (before any code is generated).
@@ -453,17 +591,20 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             let Some(info) = self.fns.get(key) else { continue };
             let params: Vec<(String, Ty)> = info.params.iter().map(|p| (p.name.clone(), p.ty.clone())).collect();
             let ret = info.ret.clone();
-            if self.async_fns.contains(key) {
-                errors.push(format!("`import \"js\" async fn {}`: `async` imports arrive with milestone M7 of Phase 15 (Document 21 §9.13)", name));
-                continue;
-            }
+            let (role, js_name) = if let Some(n) = name.strip_prefix("__js_start_") {
+                (ImportRole::Start, n.to_string())
+            } else if let Some(n) = name.strip_prefix("__js_finish_") {
+                (ImportRole::Finish, n.to_string())
+            } else {
+                (ImportRole::Plain, name.clone())
+            };
             let obj = ns.strip_prefix("js:").unwrap_or("");
             if matches!(obj, "stdout" | "stderr") {
                 errors.push(format!("`import \"{}\"`: the namespace `{}` is reserved for the output callbacks of `instantiate` (Document 21 §9.5); use another name", ns, obj));
                 continue;
             }
             let Some((nodes, rn, descs, rd)) = self.classify_sig("`import \"js\"`", &format!("`import \"{}\" fn {}`", ns, name), &params, &ret, &mut errors) else { continue };
-            let sig = ImportSig { namespace: ns.clone(), name: name.clone(), params: nodes, ret: rn, param_desc: descs, ret_desc: rd };
+            let sig = ImportSig { namespace: ns.clone(), name: name.clone(), js_name, role, params: nodes, ret: rn, param_desc: descs, ret_desc: rd };
             // two declarations of the same host function (in different modules) must agree on the types
             if let Some(prev) = self.import_sigs.iter().find(|s| s.namespace == sig.namespace && s.name == sig.name) {
                 let same = prev.ret.ty == sig.ret.ty && prev.params.iter().map(|p| &p.1.ty).eq(sig.params.iter().map(|p| &p.1.ty));

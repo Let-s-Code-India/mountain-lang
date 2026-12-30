@@ -1534,6 +1534,40 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             let init = self.get_extern("__mtn_rt_init", None, &[], false);
             self.builder.build_call(init, &[], "")?;
         }
+        if async_main.is_some() && self.is_wasm() && self.async_main_host() {
+            // under the host the program ends through `settle(0, code)` (Document 21 §9.13 item 5): `main` runs as a task
+            let ptrt = self.context.ptr_type(AddressSpace::default());
+            let hdl = self.builder.build_call(mainf, &[], "main_future")?;
+            let ValueKind::Basic(hdl) = hdl.try_as_basic_value() else { return Err(CgErr("internal: async main handle".into())) };
+            let (poll, take, destroy) = (self.fut_poll_fn()?, self.fut_take_fn(&ret)?, self.fut_destroy_fn()?);
+            let (size, rdrop) = self.task_result_info(&ret)?;
+            let (saved_fn, saved_key, saved_alloca, saved_bb) = (self.cur_fn, self.cur_key.clone(), self.alloca_bb, self.builder.get_insert_block());
+            let done = self.main_done_fn(&ret)?;
+            self.cur_fn = saved_fn;
+            self.cur_key = saved_key;
+            self.alloca_bb = saved_alloca;
+            if let Some(bb) = saved_bb {
+                self.builder.position_at_end(bb);
+            }
+            let ut = self.usize_ty();
+            let f = self.get_extern("__mtn_rt_main_async", None, &[ptrt.into(), ptrt.into(), ptrt.into(), ptrt.into(), ut.into(), ptrt.into(), ptrt.into()], false);
+            self.builder.build_call(
+                f,
+                &[
+                    hdl.into(),
+                    poll.as_global_value().as_pointer_value().into(),
+                    take.as_global_value().as_pointer_value().into(),
+                    destroy.as_global_value().as_pointer_value().into(),
+                    ut.const_int(size, false).into(),
+                    rdrop.into(),
+                    done.as_global_value().as_pointer_value().into(),
+                ],
+                "",
+            )?;
+            self.builder.build_return(Some(&self.context.i32_type().const_zero()))?;
+            self.cur_fn = None;
+            return Ok(());
+        }
         let call_val: Option<BasicValueEnum<'ctx>> = if async_main.is_some() {
             let ptrt = self.context.ptr_type(AddressSpace::default());
             let hdl = self.builder.build_call(mainf, &[], "main_future")?;
@@ -1598,6 +1632,49 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         }
         self.cur_fn = None;
         Ok(())
+    }
+}
+
+impl<'ctx, 'a> Codegen<'ctx, 'a> {
+    /// `i32 __mtn_main_done(ptr result)`: the exit code of an `async fn main` that runs as a host task: the result is
+    /// moved out of the task's slot, an `Err` value is dropped, and `Err` is exit code 1 (as for a synchronous `main`).
+    fn main_done_fn(&mut self, ret: &Ty) -> R<FunctionValue<'ctx>> {
+        let ptrt = self.context.ptr_type(AddressSpace::default());
+        let i32t = self.context.i32_type();
+        let fd = self.module.add_function("__mtn_main_done", i32t.fn_type(&[ptrt.into()], false), None);
+        let alloca_bb = self.context.append_basic_block(fd, "entry");
+        let body_bb = self.context.append_basic_block(fd, "body");
+        self.cur_fn = Some(fd);
+        self.cur_key = "__mtn_main_done".into();
+        self.cur_sret = None;
+        self.alloca_bb = Some(alloca_bb);
+        self.dead = false;
+        self.position(body_bb);
+        let res = fd.get_nth_param(0).unwrap().into_pointer_value();
+        match ret {
+            Ty::Unit | Ty::Never => {
+                self.builder.build_return(Some(&i32t.const_zero()))?;
+            }
+            Ty::ResultTy(ok, _) if **ok == Ty::Unit => {
+                let v = self.load(res, ret)?;
+                if self.needs_drop(ret) {
+                    let lt = self.llty(ret)?;
+                    let tmp = self.builder.build_alloca(lt, "main_result_drop")?;
+                    self.builder.build_store(tmp, v)?;
+                    let g = self.drop_glue(ret)?;
+                    self.builder.build_call(g, &[tmp.into()], "")?;
+                }
+                let tag = self.builder.build_extract_value(v.into_struct_value(), 0, "tag")?.into_int_value();
+                let is_err = self.builder.build_int_compare(IntPredicate::NE, tag, i32t.const_zero(), "is_err")?;
+                let code = self.builder.build_select(is_err, i32t.const_int(1, false), i32t.const_zero(), "code")?;
+                self.builder.build_return(Some(&code))?;
+            }
+            other => return Err(CgErr(format!("`fn main` must return `()` or `Result<(), E>`, found `{}`", other))),
+        }
+        self.alloca_builder.position_at_end(alloca_bb);
+        self.alloca_builder.build_unconditional_branch(body_bb)?;
+        self.cur_fn = None;
+        Ok(fd)
     }
 }
 

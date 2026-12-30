@@ -169,7 +169,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
                     mk(BT::Boxed(Box::new(en)))
                 }
                 [GenericArg::Type(Ty::DynTrait(..)), ..] => {
-                    Err(self.cannot(ctx, ty, "`Box<dyn Trait>` has no JavaScript form (only `Box<dyn Fn(..) -> R>` does)"))
+                    Err(self.cannot(ctx, ty, "`Box<dyn Trait>` has no JavaScript form (function values of this kind arrive with Phase 16 (A2); use a `fn(A, …) -> R` value for a callback)"))
                 }
                 _ => Err(self.cannot(ctx, ty, "a `Box` with its own allocator cannot cross the boundary")),
             },
@@ -182,7 +182,7 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
             Ty::Generic(..) => Err(self.cannot(ctx, ty, "this type is not a boundary type")),
             Ty::Ref(..) => Err(self.cannot(ctx, ty, "references (`borrow`, `ref`) cannot cross the boundary: pass the value itself")),
             Ty::RawPtr(..) => Err(self.cannot(ctx, ty, "raw pointers cannot cross the boundary")),
-            Ty::DynTrait(..) => Err(self.cannot(ctx, ty, "`dyn Trait` cannot cross the boundary (only `Box<dyn Fn(..) -> R>` can)")),
+            Ty::DynTrait(..) => Err(self.cannot(ctx, ty, "`dyn Trait` cannot cross the boundary (function values of this kind arrive with Phase 16 (A2); use a `fn(A, …) -> R` value for a callback)")),
             Ty::Fn(ps, r) => {
                 if pos != Pos::Param {
                     return Err(self.cannot(ctx, ty, "a function value can only be a direct parameter (not a result, a field, an element or an argument of another function value)"));

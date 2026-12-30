@@ -549,4 +549,32 @@ impl<'ctx, 'a> Codegen<'ctx, 'a> {
         self.position(done);
         Ok(self.unit())
     }
+
+    /// `__await_host(id)` (the body of an `import "js" async fn`): the task suspends until the glue reports the
+    /// promise of request `id` as settled (`__mtn_resolve` / `__mtn_reject`, Document 21 §9.13 item 2).
+    pub(super) fn gen_await_host(&mut self, arg: &Expr) -> R<V<'ctx>> {
+        self.require_async("an `import \"js\" async fn`")?;
+        let i32t = self.context.i32_type();
+        let i8t = self.context.i8_type();
+        let ptrt = self.context.ptr_type(AddressSpace::default());
+        let id = self.expr_as(arg, &Ty::U32)?;
+        let idslot = self.alloca(i32t.into(), "hostid")?;
+        self.builder.build_store(idslot, id)?;
+        let reg = self.alloca(i8t.into(), "registered")?;
+        self.builder.build_store(reg, i8t.const_zero())?;
+        let (head, pend, done) = (self.new_block("host_head"), self.new_block("host_pending"), self.new_block("host_done"));
+        self.builder.build_unconditional_branch(head)?;
+        self.position(head);
+        let iv = self.builder.build_load(i32t, idslot, "id")?;
+        let f = self.rt_decl("__mtn_rt_host_wait", Some(i32t.into()), &[i32t.into(), ptrt.into()]);
+        let r = self.builder.build_call(f, &[iv.into(), reg.into()], "r")?;
+        let ValueKind::Basic(r) = r.try_as_basic_value() else { return Err(CgErr("internal: host_wait".into())) };
+        let settled = self.builder.build_int_compare(inkwell::IntPredicate::NE, r.into_int_value(), i32t.const_zero(), "settled")?;
+        self.builder.build_conditional_branch(settled, done, pend)?;
+        self.position(pend);
+        self.gen_suspend(false, true)?;
+        self.builder.build_unconditional_branch(head)?;
+        self.position(done);
+        Ok(self.unit())
+    }
 }

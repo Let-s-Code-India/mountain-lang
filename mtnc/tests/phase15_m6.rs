@@ -273,6 +273,8 @@ fn ping_pong_100000_messages_between_async_tasks() {
     }
 }
 
+const STACK_INVERSION: &str = "synchronous tasks are blocked inside each other: the task below could continue, but it sits under the task that is waiting (the wasm build without --threads has one call stack). Use `async` tasks, or the threaded build planned for Phase 22.";
+
 const PING_PONG_SYNC: &str = "fn pong(rx: Receiver<i64>, tx: Sender<i64>) -> i64 {
     let mut n: i64 = 0;
     loop {
@@ -308,7 +310,23 @@ fn known_limit_synchronous_ping_pong_hits_the_stack_inversion_panic() {
     }
     let (_out, err, code, _l) = run_source_wasm(PING_PONG_SYNC, false);
     assert_eq!(code, 101, "{err}");
-    assert!(err.contains("deadlock: no task can make progress"), "{err}");
+    assert!(err.contains(&format!("thread 'main' panicked: {STACK_INVERSION}")), "{err}");
+    assert!(!err.contains("deadlock: no task can make progress"), "{err}");
+}
+
+/// KNOWN LIMIT (Doc 21 §9.9 rule 6): the pipeline of synchronous tasks over bounded channels.
+#[test]
+fn known_limit_channel_pipeline_hits_the_stack_inversion_panic() {
+    if !wasm_ready() {
+        return;
+    }
+    let d = common::TempDir::new("p15m6pipe");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/concurrency/channel_pipeline.mtn");
+    let js = build_wasm(&src, &d.path, false);
+    let (out, err, code, _l) = run_with_live(&js, &d.path);
+    assert_eq!(code, 101, "{err}");
+    assert_eq!(out, "");
+    assert!(err.contains(&format!("thread 'main' panicked: {STACK_INVERSION}")), "{err}");
 }
 
 #[test]
@@ -328,6 +346,7 @@ fn a_deadlock_ends_with_the_panic_and_exit_101_never_a_hang() {
     assert_eq!(out, "waiting\n");
     assert_eq!(code, 101, "{err}");
     assert!(err.contains("thread 'main' panicked: deadlock: no task can make progress"), "{err}");
+    assert!(!err.contains("blocked inside each other"), "{err}");
     // two tasks waiting for each other's locks of a channel
     let src2 = "fn a(rx: Receiver<i64>, tx: Sender<i64>) -> i64 { match rx.recv() { Some(v) => { tx.send(v); v } None => 0 } }
 fn main() {
@@ -339,7 +358,8 @@ fn main() {
     println(h.join());
     drop(t1);
 }";
-    let (_o, err, code, _l) = run_source_wasm(src2, true);
+    let (_o, err, code, _l) = run_source_wasm(src2, false);
+    assert!(!err.contains("blocked inside each other"), "{err}");
     assert_eq!(code, 101, "{err}");
     assert!(err.contains("deadlock: no task can make progress"), "{err}");
 }
@@ -374,4 +394,15 @@ async fn main() {
     let (out, err, code, live) = run_source_wasm(src, false);
     assert_eq!((out.as_str(), code, live), ("30\n120\n", 0, 0), "{err}");
     assert!(t.elapsed().as_millis() >= 100);
+}
+
+#[test]
+fn a_dyn_type_at_the_boundary_names_phase_16_a2() {
+    let d = common::TempDir::new("p15m6dyn");
+    let f = d.path.join("d.mtn");
+    fs::write(&f, "trait Shape { fn area(borrow self) -> i32; }\nexport fn f(cb: Box<dyn Shape>) -> i32 { return 1; }\nfn main() {}\n").unwrap();
+    let o = mtnc().arg("check").arg(&f).args(["--target", "wasm"]).output().unwrap();
+    assert!(!o.status.success());
+    let e = String::from_utf8_lossy(&o.stderr);
+    assert!(e.contains("function values of this kind arrive with Phase 16 (A2)"), "{e}");
 }

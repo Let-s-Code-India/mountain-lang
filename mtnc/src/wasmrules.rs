@@ -46,7 +46,9 @@ pub fn check(program: &Program, info: &ResolveInfo) -> Vec<String> {
         if !(f.is_export || f.js_import.is_some()) || !in_root_package(it) {
             continue;
         }
-        let name = plain_name(&f.name);
+        let plain = plain_name(&f.name);
+        // the two halves of an `import "js" async fn` are named after the function the user wrote
+        let name = plain.strip_prefix("__js_start_").or_else(|| plain.strip_prefix("__js_finish_")).map(|n| n.to_string()).unwrap_or(plain);
         let what = if f.is_export { "export" } else { "import \"js\"" };
         let at = place(it);
         let mut bad = |msg: String| errors.push(format!("error: {} --> {}", msg, at));
@@ -129,7 +131,7 @@ impl<'a> Cx<'a> {
             Type::Never => Err("the never type has no value".into()),
             Type::Ref { .. } => Err("references (`borrow`, `&`) cannot cross the boundary; pass the value itself".into()),
             Type::RawPtr { .. } => Err("raw pointers cannot cross the boundary".into()),
-            Type::Dyn(..) => Err("only `Box<dyn Fn…>` is allowed among the `dyn` types".into()),
+            Type::Dyn(..) => Err("`dyn` types cannot cross the boundary: function values of this kind arrive with Phase 16 (A2); use a `fn(A, …) -> R` value for a callback".into()),
             Type::Assoc(..) => Err("an associated type is not a concrete boundary type".into()),
             Type::ConstArg(_) => Err("a constant is not a type".into()),
             Type::Array(inner, _) => self.boundary(inner, Pos::Inner),

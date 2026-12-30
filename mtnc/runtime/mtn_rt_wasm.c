@@ -23,6 +23,12 @@ HOST("write") extern void mtn_host_write(i32 fd, const void *p, i32 len);
 HOST("exit") extern void mtn_host_exit(i32 code);
 HOST("nowMs") extern double mtn_host_now_ms(void);
 HOST("fmtF64") extern void mtn_host_fmt_f64(i32 fd, double v, i32 newline);
+#ifdef MTN_ASYNC
+/* only in a module that uses `async` across the boundary (Document 21 §9.13) */
+HOST("armTimer") extern void mtn_host_arm_timer(double ms);
+HOST("settle") extern void mtn_host_settle(i32 id, i32 ptr);
+void __mtn_host_settle(i32 id, i32 ptr) { mtn_host_settle(id, ptr); }
+#endif
 
 /* ------------------------------------------------------------------ process ------------------------------- */
 
@@ -730,7 +736,12 @@ float powf(float x, float y) { return (float)pow((double)x, (double)y); }
 extern int __mtn_main(void); /* the generated `main` wrapper (named `__mtn_main` for wasm) */
 
 #ifndef MTN_NO_START
+#ifdef MTN_ASYNC
+extern int __mtn_async_start(void);
+__attribute__((export_name("_start"))) int _start(void) { return __mtn_async_start(); }
+#else
 __attribute__((export_name("_start"))) int _start(void) { return __mtn_main(); }
+#endif
 #endif
 
 /* ================================================================================================================
@@ -787,6 +798,9 @@ typedef struct Task {
     struct Chan *chan_wait;
     struct Task *chan_next;
     struct Task *next, *prev;
+    void (*export_done)(void *res, i32 id); /* `export async fn`: hands the result to the glue (§9.13 item 1) */
+    i32 export_id;
+    int (*main_done)(void *res);           /* `async fn main` under the host: computes the exit code */
 } Task;
 
 typedef struct Msg {
@@ -815,6 +829,9 @@ static Task *g_qhead, *g_qtail; /* ready queue */
 static long g_pending;          /* tasks not yet finished (queued, running or waiting) */
 static Task *t_cur;             /* the future task being polled right now */
 static Actor *g_actors;
+static i32 g_exit_code;
+static int g_code_set;    /* `main` has ended with this exit code */
+static long g_hostpend;   /* promises of the host that tasks wait for (Document 21 §9.13 item 4) */
 static TimerEnt *g_heap;
 static usize g_nheap, g_capheap;
 
@@ -986,6 +1003,15 @@ static void run_task(Task *t) {
         if (t->res_size) t->take(t->hdl, t->res);
         t->destroy(t->hdl);
         t->hdl = 0;
+        if (t->export_done) { /* the value moves to the glue */
+            t->export_done(t->res, t->export_id);
+            t->res_drop = 0;
+        }
+        if (t->main_done) {
+            g_exit_code = t->main_done(t->res);
+            g_code_set = 1;
+            t->res_drop = 0;
+        }
     }
     if (finish(t)) {
         if (t->res_drop) t->res_drop(t->res);
@@ -1002,8 +1028,17 @@ static int run_one(void) {
     return 1;
 }
 
-/* The one blocking primitive: runs other tasks (and waits for timers) until `ready(arg)` holds. */
+/* The one blocking primitive: runs other tasks (and waits for timers) until `ready(arg)` holds.
+ * Every active call is a frame of a list on the C stack (innermost first). When nothing can run, the frames
+ * below the innermost one are asked whether they could continue: if one could, the program is stuck only
+ * because that frame sits under this one (Doc 21 §9.9 rule 6: stack inversion); if none could, it is a real
+ * deadlock (rule 3). The `ready` functions only read state, so asking is harmless. */
+typedef struct WaitFrame { int (*ready)(void *); void *arg; struct WaitFrame *outer; } WaitFrame;
+static WaitFrame *g_wait_top;
+
 static void block_until(int (*ready)(void *), void *arg) {
+    WaitFrame me = {ready, arg, g_wait_top};
+    g_wait_top = &me;
     while (!ready(arg)) {
         fire_timers();
         if (run_one()) continue;
@@ -1012,8 +1047,14 @@ static void block_until(int (*ready)(void *), void *arg) {
             while (now_ns() < when) {}
             continue;
         }
+        if (g_hostpend > 0)
+            rt_panic("a synchronous wait cannot finish while it waits for a JavaScript promise; use `await`");
+        for (WaitFrame *f = me.outer; f; f = f->outer)
+            if (f->ready(f->arg))
+                rt_panic("synchronous tasks are blocked inside each other: the task below could continue, but it sits under the task that is waiting (the wasm build without --threads has one call stack). Use `async` tasks, or the threaded build planned for Phase 22.");
         rt_panic("deadlock: no task can make progress");
     }
+    g_wait_top = me.outer;
 }
 
 void __mtn_rt_init(void) {}
@@ -1175,13 +1216,12 @@ void __mtn_rt_block_on(void *hdl, poll_fn poll, take_fn take, destroy_fn destroy
 
 void __mtn_rt_pin_to_core(usize n) { (void)n; }
 
-static int idle_ready(void *p) {
+__attribute__((unused)) static int idle_ready(void *p) {
     (void)p;
     return g_pending == 0;
 }
 
-void __mtn_rt_shutdown(void) {
-    block_until(idle_ready, 0);
+static void free_runtime(void) {
     while (g_actors) {
         Actor *a = g_actors;
         g_actors = a->all_next;
@@ -1193,6 +1233,16 @@ void __mtn_rt_shutdown(void) {
     g_heap = 0;
     g_capheap = g_nheap = 0;
 }
+
+#ifdef MTN_ASYNC
+static void pump(void);
+void __mtn_rt_shutdown(void) { pump(); } /* the host waits for the rest (`settle(0, code)`) */
+#else
+void __mtn_rt_shutdown(void) {
+    block_until(idle_ready, 0);
+    free_runtime();
+}
+#endif
 
 /* ---- locks (`[8 x i32]`, all zero = unlocked) ---- */
 typedef struct {
@@ -1516,3 +1566,135 @@ int __mtn_chan_select_poll(void **chs, int n, void **outs, void *regs_) {
     return -1;
 }
 usize __mtn_sel_reg_size(void) { return sizeof(SelReg); }
+
+#ifdef MTN_ASYNC
+/* ================================================================================================================
+ * `async` across the boundary (Phase 15 M7; Document 21 §9.13).
+ *
+ *  - After EVERY entry from JavaScript (an `export async fn` call, `__mtn_resolve`/`__mtn_reject`, the timer) the
+ *    runtime runs the ready tasks until none is ready (`pump`), then arms the host's timer for the earliest sleeping
+ *    task (`mtn_host.armTimer`) and returns. Tasks that wait for a promise of the host arm nothing: the settling of the
+ *    promise enters again.
+ *  - A request is the call of one `import "js" async fn`; its id is chosen by the glue. `__mtn_rt_host_wait` suspends
+ *    the calling task until the glue reports the id as settled.
+ *  - `settle(0, code)` is the end of the program: `main` returned, no task is left, no timer, no promise (the glue's
+ *    `run()` resolves with `code`).
+ * ============================================================================================================== */
+typedef struct { Task *waiter; int state; } HostReq; /* state: 0 free/unused, 1 waited for, 2 settled */
+static HostReq *g_reqs;
+static usize g_nreqs;
+static int g_main_async, g_completed, g_in_pump, g_started;
+
+static HostReq *req_at(u32 id) {
+    if (id >= g_nreqs) {
+        usize nn = g_nreqs ? g_nreqs : 16;
+        while (nn <= id) nn *= 2;
+        HostReq *nr = rt_alloc(nn * sizeof(HostReq));
+        if (g_reqs) {
+            memcpy(nr, g_reqs, g_nreqs * sizeof(HostReq));
+            rt_free(g_reqs, g_nreqs * sizeof(HostReq));
+        }
+        g_reqs = nr;
+        g_nreqs = nn;
+    }
+    return &g_reqs[id];
+}
+
+int __mtn_rt_host_wait(u32 id, unsigned char *registered) {
+    HostReq *r = req_at(id);
+    if (r->state == 2) {
+        r->state = 0;
+        r->waiter = 0;
+        return 1;
+    }
+    if (!*registered) {
+        *registered = 1;
+        r->state = 1;
+        r->waiter = t_cur;
+        g_hostpend++;
+    }
+    return 0;
+}
+
+/* the end of the program, once: `main` is over and nothing is left to wait for */
+static void try_complete(void) {
+    if (g_completed || !g_code_set) return;
+    if (g_pending != 0 || g_nheap != 0 || g_hostpend != 0) return;
+    g_completed = 1;
+    free_runtime();
+    if (g_reqs) rt_free(g_reqs, g_nreqs * sizeof(HostReq));
+    g_reqs = 0;
+    g_nreqs = 0;
+    mtn_host_settle(0, g_exit_code);
+}
+
+static void pump(void) {
+    if (g_in_pump) return; /* an entry from inside a running task: the outer loop continues */
+    g_in_pump = 1;
+    for (;;) {
+        fire_timers();
+        if (!run_one()) break;
+    }
+    g_in_pump = 0;
+    if (g_nheap) {
+        u64 when = g_heap[0].when, now = now_ns();
+        double ms = when > now ? (double)(when - now) / 1000000.0 : 0.0;
+        mtn_host_arm_timer(ms);
+    }
+    try_complete();
+    if (!g_completed && g_pending == 0 && g_hostpend == 0 && g_nheap == 0) { /* idle: give the tables back */
+        if (g_reqs) rt_free(g_reqs, g_nreqs * sizeof(HostReq));
+        g_reqs = 0;
+        g_nreqs = 0;
+        if (g_heap) rt_free(g_heap, g_capheap * sizeof(TimerEnt));
+        g_heap = 0;
+        g_capheap = 0;
+    }
+    /* a program that runs `main` and has nothing left that could wake a task: nothing will ever happen (§9.9 rule 3) */
+    if (g_started && !g_completed && g_pending > 0 && !g_qhead && !g_nheap && g_hostpend == 0 && (g_code_set || g_main_async))
+        rt_panic("deadlock: no task can make progress");
+}
+
+void __mtn_rt_pump(void) { pump(); }
+
+void __mtn_rt_export_async(void *hdl, poll_fn poll, take_fn take, destroy_fn destroy, usize res_size, drop_fn res_drop, i32 id, void (*done)(void *, i32)) {
+    Task *t = spawn_future_impl(hdl, poll, take, destroy, res_size, res_drop);
+    t->handle_alive = 0;
+    t->export_done = done;
+    t->export_id = id;
+}
+
+void __mtn_rt_main_async(void *hdl, poll_fn poll, take_fn take, destroy_fn destroy, usize res_size, drop_fn res_drop, int (*done)(void *)) {
+    Task *t = spawn_future_impl(hdl, poll, take, destroy, res_size, res_drop);
+    t->handle_alive = 0;
+    t->main_done = done;
+    g_main_async = 1;
+}
+
+static void settle_req(u32 id) {
+    if (id != 0) {
+        HostReq *r = req_at(id);
+        if (r->state == 1) {
+            r->state = 2;
+            g_hostpend--;
+            if (r->waiter) wake(r->waiter);
+        }
+    }
+    pump();
+}
+__attribute__((export_name("__mtn_resolve"))) void __mtn_resolve(u32 id) { settle_req(id); }
+__attribute__((export_name("__mtn_reject"))) void __mtn_reject(u32 id) { settle_req(id); }
+
+#ifndef MTN_NO_START
+int __mtn_async_start(void) {
+    g_started = 1;
+    int code = __mtn_main();
+    if (!g_main_async) {
+        g_exit_code = code;
+        g_code_set = 1;
+    }
+    pump();
+    return 0;
+}
+#endif
+#endif /* MTN_ASYNC */
