@@ -724,6 +724,9 @@ fn no_phase_15_gate_message_is_left_anywhere() {
                 continue;
             }
             let code = line.split("//").next().unwrap_or("");
+            if code.contains("mtnc 1.0.0-dev (Phase 15") {
+                continue; // the version banner names the phase on purpose (it is not a gate)
+            }
             if !code.contains('"') {
                 continue;
             }

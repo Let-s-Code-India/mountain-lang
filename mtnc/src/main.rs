@@ -37,7 +37,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "--version" | "-V" => {
-            println!("mtnc 1.0.0-dev (Phase 14 — modules and packages)");
+            println!("mtnc 1.0.0-dev (Phase 15 — WebAssembly target)");
             ExitCode::SUCCESS
         }
         "test" | "bench" | "doc" | "fmt" => {

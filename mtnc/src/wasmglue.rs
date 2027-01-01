@@ -755,7 +755,7 @@ function makeOutput(imports, fs) {
   const decoders = [null, new TextDecoder("utf-8"), new TextDecoder("utf-8")];
   const pending = ["", "", ""]; // browser: the unfinished line of each fd
   const sinks = [null, imports.stdout, imports.stderr];
-  return function put(fd, bytes) {
+  function put(fd, bytes) {
     if (fd !== 1 && fd !== 2) return;
     const sink = sinks[fd];
     if (sink) {
@@ -777,7 +777,17 @@ function makeOutput(imports, fs) {
       pending[fd] = lines.pop();
       for (const l of lines) (fd === 1 ? console.log : console.error)(l);
     }
+  }
+  // browser: the last line of a program that ends without a newline is written when `run()` ends
+  put.flush = () => {
+    for (const fd of [1, 2]) {
+      if (!sinks[fd] && !fs && pending[fd] !== "") {
+        (fd === 1 ? console.log : console.error)(pending[fd]);
+        pending[fd] = "";
+      }
+    }
   };
+  return put;
 }
 
 async function loadBytes(fs) {
@@ -1204,6 +1214,7 @@ const RUN_JS: &str = r#"
       }
     } finally {
       running = false;
+      put.flush();
     }
     return code;
   }
@@ -1289,6 +1300,7 @@ const RUN_ASYNC_JS: &str = r#"
       return await done;
     } finally {
       running = false;
+      put.flush();
     }
   }
 "#;

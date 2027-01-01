@@ -32,14 +32,14 @@ fn manifest(name: &str, version: &str, deps: &str) -> String {
 // ====================================================================================== banner
 
 #[test]
-fn the_version_banner_names_phase_14() {
+fn the_version_banner_names_phase_15() {
     for flag in ["--version", "-V"] {
         let o = mtnc().arg(flag).output().unwrap();
         assert!(o.status.success());
-        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "mtnc 1.0.0-dev (Phase 14 — modules and packages)");
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "mtnc 1.0.0-dev (Phase 15 — WebAssembly target)");
     }
     let readme = fs::read_to_string(root().parent().unwrap().join("README.md")).unwrap();
-    assert!(readme.contains("mtnc 1.0.0-dev (Phase 14 — modules and packages)"));
+    assert!(readme.contains("mtnc 1.0.0-dev (Phase 15 — WebAssembly target)"));
 }
 
 // ====================================================================================== rules that had no own test
