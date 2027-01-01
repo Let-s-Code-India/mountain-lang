@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Mountain calculator</title>
+<h1>Mountain calculator</h1>
+<p>Build the module next to this page, then serve the folder:</p>
+<pre>mtnc build examples/wasm/calc --target wasm -o examples/wasm/browser
+cd examples/wasm/browser &amp;&amp; python3 -m http.server 8000</pre>
+<input id="a" type="number" value="6"> × <input id="b" type="number" value="7">
+<button id="go">Multiply</button>
+<p id="result">…</p>
+<script type="module">
+  import { instantiate } from "./calc.js";
+  const calc = await instantiate();
+  document.getElementById("go").addEventListener("click", () => {
+    const a = Number(document.getElementById("a").value);
+    const b = Number(document.getElementById("b").value);
+    const p = calc.mul(a, b);
+    document.getElementById("result").textContent = a + " × " + b + " = " + p + " (" + calc.parity(p) + ")";
+  });
+  document.getElementById("result").textContent = "ready: 2 + 3 = " + calc.add(2, 3);
+</script>

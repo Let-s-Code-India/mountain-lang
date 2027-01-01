@@ -501,11 +501,12 @@ fn build_wasm(input: &Path, cmd: &str, run: bool, out: Option<PathBuf>, opts: &O
     } else {
         out.unwrap_or(default_dir)
     };
-    let dir_existed = dir.exists();
+    if let Err(m) = driver::check_out_dir(&dir) {
+        eprintln!("mtnc {}: {}", cmd, m);
+        return ExitCode::FAILURE;
+    }
     if let Err(errs) = driver::build_wasm_unit(unit, &dir, &name, opts) {
-        if !dir_existed {
-            let _ = fs::remove_dir(&dir); // only if it is empty: a failed build leaves no directory behind
-        }
+        // nothing was written: the module is staged in a temporary directory and copied at the very end
         match &source_path {
             Some(sp) => report(sp, &errs),
             None => {

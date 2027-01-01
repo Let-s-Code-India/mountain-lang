@@ -670,8 +670,17 @@ fn every_example_compiles_to_verified_wasm_ir() {
 
 #[test]
 fn lockfree_stack_is_rejected_on_wasm_because_its_literal_does_not_fit_a_32_bit_usize() {
+    // The example has two problems on wasm: it needs OS threads (refused by the type check, M8: register 216) and its
+    // 48-bit mask does not fit a 32-bit `usize`. The type check comes first, so the literal rule is tested on the
+    // same constant in a program of its own; the example itself must still be refused.
     let f = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/concurrency/lockfree_stack.mtn");
     let o = mtnc().arg("build").arg(&f).args(["--target", "wasm", "--emit-ir"]).output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("thread::spawnOS"), "{}", String::from_utf8_lossy(&o.stderr));
+    let d = common::TempDir::new("p15m1lit");
+    let lit = d.path.join("lit.mtn");
+    fs::write(&lit, "const PTR_MASK: usize = 281474976710655; // 2^48 - 1\nfn main() { println(PTR_MASK); }\n").unwrap();
+    let o = mtnc().arg("build").arg(&lit).args(["--target", "wasm", "--emit-ir"]).output().unwrap();
     let t = String::from_utf8_lossy(&o.stderr);
     assert!(!o.status.success());
     assert!(t.contains("281474976710655") && t.contains("out of range for `usize`"), "{}", t);

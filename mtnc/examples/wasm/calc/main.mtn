@@ -1,0 +1,50 @@
+// A small calculator for JavaScript (Document 21): every `export fn` becomes a function of the generated
+// `calc.js`. Build it with `mtnc build examples/wasm/calc --target wasm`.
+export fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+export fn mul(a: i32, b: i32) -> i32 {
+    return a * b;
+}
+
+// `Err` becomes a thrown `MountainError` whose `.error` is the message.
+export fn divide(a: i32, b: i32) -> Result<i32, String> {
+    if b == 0 {
+        return Err(String::from("division by zero"));
+    }
+    return Ok(a / b);
+}
+
+export fn factorial(n: u32) -> u64 {
+    let mut result: u64 = 1;
+    let mut i: u32 = 2;
+    while i <= n {
+        result = result * (i as u64);
+        i = i + 1;
+    }
+    return result;
+}
+
+// An array arrives as a JavaScript array; `count` says how many entries to use.
+export fn average(values: [f64], count: usize) -> f64 {
+    let mut sum = 0.0;
+    let mut i: usize = 0;
+    while i < count {
+        sum = sum + values[i];
+        i = i + 1;
+    }
+    return sum / (count as f64);
+}
+
+// Text goes in and out as JavaScript strings.
+export fn parity(n: i32) -> String {
+    if n % 2 == 0 {
+        return String::from("even");
+    }
+    return String::from("odd");
+}
+
+fn main() {
+    println("calc is ready");
+}

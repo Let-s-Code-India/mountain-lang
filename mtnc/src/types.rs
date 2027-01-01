@@ -1182,6 +1182,8 @@ pub struct TypeChecker {
     pub method_instances: HashMap<usize, (String, String, Vec<Ty>)>,
     /// set by the driver for the check after `strip_generics`: generic method templates are gone then
     pub final_pass: bool,
+    /// set for `--target wasm`: `thread::spawnOS` is a compile error (Document 21 §9.9 rule 5)
+    pub no_os_threads: bool,
     /// `match` expressions (by address) whose scrutinee lives behind a reference: owning bindings are `&T`.
     pub match_by_ref: std::collections::HashSet<usize>,
     /// Expressions (by address) coerced to a trait object: (source type, target type). Phase 11c C5.
@@ -1478,6 +1480,7 @@ impl TypeChecker {
             instances: HashMap::new(),
             method_instances: HashMap::new(),
             final_pass: false,
+            no_os_threads: false,
             match_by_ref: std::collections::HashSet::new(),
             dyn_coercions: HashMap::new(),
             self_borrowed: false,
@@ -3237,6 +3240,9 @@ impl TypeChecker {
                         if args.len() != 1 {
                             self.errors.push(TypeError { message: format!("`thread::spawnOS` takes exactly one argument (a closure), found {}", args.len()), context: ctx.into() });
                             return Ty::Generic("JoinHandle".into(), vec![GenericArg::Type(Ty::Unit)]);
+                        }
+                        if self.no_os_threads {
+                            self.errors.push(TypeError { message: "`thread::spawnOS` needs OS threads, which the wasm target does not have (planned with `--threads`, Phase 22)".to_string(), context: ctx.into() });
                         }
                         return self.check_task_spawn(&args[0].value, "thread::spawnOS", env, ctx);
                     }

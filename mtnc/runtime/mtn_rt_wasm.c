@@ -93,7 +93,7 @@ usize strlen(const char *s) {
  *    chunk are carved one by one (bump) and returned to the chunk's own free list. Chunks with room are kept on a
  *    per-class list; a chunk whose blocks are all free goes back to the page allocator.
  *  - Everything else is a page-granular "large" block (4 KiB pages; alignment up to any power of two): carved out
- *    of the free page runs (address-ordered list, first fit, neighbours coalesced on free).
+ *    of the free page runs (size-bucketed lists with boundary tags: a freed block is merged with its free neighbours in O(1)).
  *  - `memory.grow` is the only source of pages. A request that cannot be met is a panic "out of memory".
  *  - Every block is 16-byte aligned. `__mtn_dealloc(ptr, size, align)` needs the same `size`/`align` as the
  *    allocation only to tell small from large; the class of a small block is read from its chunk.
@@ -104,7 +104,13 @@ usize strlen(const char *s) {
 #define NCLASS 14
 static const u16 class_size[NCLASS] = { 16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048 };
 
-typedef struct Run { usize size; struct Run *next; } Run;
+/* A free page run lives in the free memory itself: a header {size, next, prev} at its start and a copy of `size` in
+ * its last 4 bytes (boundary tags). `page_flags` has two bits per 4 KiB page of the 4 GiB address space (256 KiB in .bss, so it
+ * costs no file size); bit 0 marks the first page and bit 1 the last page of a free run. That is all that is needed to
+ * find the free neighbours of a block that is freed (O(1) coalescing, no list walk), and the runs hang in size-bucketed
+ * doubly linked lists (exact buckets for 1..64 pages, powers of two above), so "which run fits" does not walk all runs
+ * (register 176: 20,000 holes followed by 20,000 larger allocations). */
+typedef struct Run { usize size; struct Run *next, *prev; } Run;
 typedef struct Chunk {
     struct Chunk *next, *prev; /* the per-class list of chunks that still have room */
     void *free;                /* free list of returned blocks */
@@ -116,7 +122,12 @@ typedef struct Chunk {
 #define CHUNK_HDR 32u
 
 extern u8 __heap_base[];
-static Run *runs;               /* free page runs, ordered by address */
+#define NPAGES (1u << 20)
+#define EXACT_BINS 64
+#define NBINS (EXACT_BINS + 15)
+#define SCAN_CAP 32
+static u8 page_flags[NPAGES / 4]; /* 2 bits per page */
+static Run *bins[NBINS];        /* free page runs by size */
 static Chunk *partial[NCLASS];  /* chunks with room, per class */
 static usize live_bytes;
 static int heap_ready;
@@ -129,45 +140,83 @@ static void out_of_memory(void) {
 
 static usize align_up(usize x, usize a) { return (x + a - 1) & ~(a - 1); }
 
-/* returns [addr, addr+bytes) to the free runs, merging with its neighbours */
-static void run_free(usize addr, usize bytes) {
-    Run *prev = 0, *cur = runs;
-    while (cur && (usize)cur < addr) {
-        prev = cur;
-        cur = cur->next;
-    }
+static unsigned page_of(usize addr) { return (unsigned)(addr / PAGE); }
+static unsigned flags_at(usize addr) {
+    unsigned p = page_of(addr);
+    return p < NPAGES ? (unsigned)(page_flags[p >> 2] >> ((p & 3u) * 2u)) & 3u : 0;
+}
+static void pg_set(usize addr, unsigned bit) { unsigned p = page_of(addr); page_flags[p >> 2] |= (u8)(bit << ((p & 3u) * 2u)); }
+static void pg_clear(usize addr, unsigned bit) { unsigned p = page_of(addr); page_flags[p >> 2] &= (u8)~(bit << ((p & 3u) * 2u)); }
+
+static int bin_of(usize pages) {
+    if (pages <= EXACT_BINS) return (int)pages - 1;
+    return EXACT_BINS + (31 - __builtin_clz((unsigned)pages)) - 6;
+}
+/* the smallest run (in pages) that the bin can hold */
+static usize bin_min(int b) { return b < EXACT_BINS ? (usize)b + 1 : (usize)1 << (b - EXACT_BINS + 6); }
+
+/* records [addr, addr+bytes) as a free run (its neighbours are known not to be free) */
+static void run_put(usize addr, usize bytes) {
     Run *r = (Run *)addr;
+    int b = bin_of(bytes / PAGE);
     r->size = bytes;
-    r->next = cur;
-    if (cur && addr + bytes == (usize)cur) { /* merge with the next run */
-        r->size += cur->size;
-        r->next = cur->next;
-    }
-    if (prev) {
-        if ((usize)prev + prev->size == addr) { /* merge with the previous run */
-            prev->size += r->size;
-            prev->next = r->next;
-        } else {
-            prev->next = r;
-        }
-    } else {
-        runs = r;
-    }
+    r->prev = 0;
+    r->next = bins[b];
+    if (r->next) r->next->prev = r;
+    bins[b] = r;
+    *(u32 *)(addr + bytes - 4) = (u32)bytes;
+    pg_set(addr, 1);
+    pg_set(addr + bytes - 1, 2);
 }
 
-/* first fit: `bytes` (a multiple of PAGE) at an address aligned to `align` (a power of two >= PAGE) */
+/* takes a free run out of its bin and clears its marks */
+static void run_take(Run *r) {
+    int b = bin_of(r->size / PAGE);
+    if (r->prev) r->prev->next = r->next; else bins[b] = r->next;
+    if (r->next) r->next->prev = r->prev;
+    pg_clear((usize)r, 1);
+    pg_clear((usize)r + r->size - 1, 2);
+}
+
+/* returns [addr, addr+bytes) to the free runs, merging with a free neighbour on either side */
+static void run_free(usize addr, usize bytes) {
+    usize end = addr + bytes;
+    if (flags_at(end) & 1) { /* the next run starts right here */
+        Run *n = (Run *)end;
+        usize nsize = n->size;
+        run_take(n);
+        bytes += nsize;
+    }
+    if (addr >= PAGE && (flags_at(addr - 1) & 2)) { /* the previous run ends right here */
+        usize psize = *(u32 *)(addr - 4);
+        Run *p = (Run *)(addr - psize);
+        run_take(p);
+        addr -= psize;
+        bytes += psize;
+    }
+    run_put(addr, bytes);
+}
+
+/* `bytes` (a multiple of PAGE) at an address aligned to `align` (a power of two >= PAGE) out of the smallest bin
+ * that has a run that fits. A bin whose smallest run fits whatever the alignment is taken at once; the other bins are
+ * looked at for at most SCAN_CAP runs (a request may then grow the memory although a fitting run exists far down a
+ * long list; that costs memory, never correctness). */
 static usize run_alloc(usize bytes, usize align) {
-    Run *prev = 0;
-    for (Run *r = runs; r; prev = r, r = r->next) {
-        usize a = (usize)r, end = a + r->size;
-        usize s = align_up(a, align);
-        if (s < a || s + bytes > end || s + bytes < s) continue;
-        Run *next = r->next;
-        /* unlink r, then put back the head and the tail that are left over */
-        if (prev) prev->next = next; else runs = next;
-        if (s > a) run_free(a, s - a);
-        if (s + bytes < end) run_free(s + bytes, end - (s + bytes));
-        return s;
+    usize pages = bytes / PAGE;
+    usize need = pages + align / PAGE - 1;
+    for (int b = bin_of(pages); b < NBINS; b++) {
+        int sure = bin_min(b) >= need;
+        int seen = 0;
+        for (Run *r = bins[b]; r && (sure || seen < SCAN_CAP); r = r->next, seen++) {
+            usize a = (usize)r, end = a + r->size;
+            usize s = align_up(a, align);
+            if (s < a || s + bytes > end || s + bytes < s) continue;
+            run_take(r);
+            /* the head and the tail that are left over are not next to a free run: no merging needed */
+            if (s > a) run_put(a, s - a);
+            if (s + bytes < end) run_put(s + bytes, end - (s + bytes));
+            return s;
+        }
     }
     return 0;
 }
@@ -188,6 +237,7 @@ static usize pages_alloc(usize bytes, usize align) {
     usize need = bytes + align;
     if (need < bytes) out_of_memory();
     usize wasm_pages = (need + 65535u) / 65536u;
+    if (wasm_pages < 16) wasm_pages = 16; /* grow by at least 1 MiB: a grow is expensive in the engine, 20,000 small ones are not */
     usize old = (usize)__builtin_wasm_memory_grow(0, wasm_pages);
     if (old == (usize)-1) out_of_memory();
     run_free(old * 65536u, wasm_pages * 65536u);

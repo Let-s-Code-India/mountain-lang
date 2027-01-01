@@ -202,7 +202,7 @@ pub struct Codegen<'ctx, 'a> {
     import_sigs: Vec<ImportSig>,
     /// function-value signatures of the boundary (callbacks, `callback.rs`)
     cb_sigs: Vec<callback::CbSig>,
-    /// keys of the `async fn`s (exports of those wait for milestone M7)
+    /// keys of the `async fn`s (an exported one gets the promise wrapper)
     async_fns: std::collections::HashSet<String>,
     /// `sret` temporaries that nothing else refers to: a big argument loaded from one is passed on directly.
     fresh_slots: std::collections::HashSet<usize>,

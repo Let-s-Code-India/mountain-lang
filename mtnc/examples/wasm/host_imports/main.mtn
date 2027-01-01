@@ -1,0 +1,28 @@
+// Functions the host (JavaScript) provides: `import "js"` looks the name up in the `imports.js` object given to
+// `instantiate`, then in `globalThis`; `import "js:Math"` uses `imports.Math`, then `globalThis.Math`.
+#target(wasm) {
+    import "js:console" fn log(message: String);
+    import "js:Math" fn hypot(a: f64, b: f64) -> f64;
+    import "js" fn double_it(x: i32) -> i32;
+    import "js" fn pick(label: String) -> Result<i32, String>;
+}
+
+#target(wasm) {
+    export fn run_all(x: i32) -> i32 {
+        log(String::from("run_all called"));
+        let d = double_it(x);
+        let h = hypot(3.0, 4.0);
+        let picked = match pick(String::from("lucky")) {
+            Ok(n) => n,
+            Err(e) => {
+                log(e);
+                -1
+            }
+        };
+        return d + (h as i32) + picked;
+    }
+}
+
+fn main() {
+    println("host_imports needs a JavaScript host; build it with --target wasm");
+}

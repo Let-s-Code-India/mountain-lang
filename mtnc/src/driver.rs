@@ -87,6 +87,8 @@ pub struct Unit {
     /// every package of the graph with the number of `.mtn` files read from it, keyed by its canonical directory
     /// (so a caller that checks several units can count a shared package once)
     pub package_files: Vec<(std::path::PathBuf, usize)>,
+    /// the `--target` the unit was loaded for (`wasm`: `thread::spawnOS` is rejected by the type check)
+    pub target: Target,
 }
 
 fn lex_and_parse(src: &str, file: Option<&str>, target: Target, dropped: &mut std::collections::BTreeMap<String, String>) -> Result<(Program, bool), Vec<String>> {
@@ -130,7 +132,7 @@ pub fn load_single_for(src: &str, target: Target) -> Result<Unit, Vec<String>> {
     if !rule_errors.is_empty() {
         return Err(rule_errors);
     }
-    Ok(Unit { program: r.program, wants_async, info: r.info, package_files: Vec::new() })
+    Ok(Unit { program: r.program, wants_async, info: r.info, package_files: Vec::new(), target })
 }
 
 /// The package in `root` and all its dependencies (Document 15 §8.6, §8.11): every module of every package is
@@ -219,7 +221,7 @@ pub fn load_project_unit_for(root: &std::path::Path, locked: bool, target: Targe
         .iter()
         .map(|p| (std::fs::canonicalize(&p.pkg.root).unwrap_or_else(|_| p.pkg.root.clone()), 1 + p.pkg.modules.iter().filter(|m| m.file.is_some()).count()))
         .collect();
-    Ok((Unit { program: r.program, wants_async, info: r.info, package_files }, root_pkg.clone()))
+    Ok((Unit { program: r.program, wants_async, info: r.info, package_files, target }, root_pkg.clone()))
 }
 
 pub fn check_source(src: &str) -> Result<Checked, Vec<String>> {
@@ -235,10 +237,10 @@ pub fn check_source_for(src: &str, target: Target) -> Result<Checked, Vec<String
 /// the file and the module path.
 pub fn check_unit(unit: Unit) -> Result<Checked, Vec<String>> {
     let info = unit.info.clone();
-    check_parsed(unit.program, unit.wants_async, &unit.info).map_err(|es| es.iter().map(|e| info.annotate(e)).collect())
+    check_parsed(unit.program, unit.wants_async, &unit.info, unit.target).map_err(|es| es.iter().map(|e| info.annotate(e)).collect())
 }
 
-fn check_parsed(mut program: Program, wants_async_leaves: bool, info: &crate::resolve::ResolveInfo) -> Result<Checked, Vec<String>> {
+fn check_parsed(mut program: Program, wants_async_leaves: bool, info: &crate::resolve::ResolveInfo, target: Target) -> Result<Checked, Vec<String>> {
     let drop_errors = crate::dropcheck::check(&program);
     if !drop_errors.is_empty() {
         return Err(drop_errors);
@@ -257,6 +259,7 @@ fn check_parsed(mut program: Program, wants_async_leaves: bool, info: &crate::re
     crate::scope::scope_nested_items(&mut program);
     desugar::inline_generic_default_methods(&mut program);
     let mut tc = TypeChecker::new();
+    tc.no_os_threads = target == Target::Wasm;
     tc.check_program(&program);
     let mut errors: Vec<String> = tc.errors.iter().map(|e| e.to_string()).collect();
     // Document 15 §8.5: field and method visibility needs the receiver types, so it runs right here
@@ -288,6 +291,7 @@ fn check_parsed(mut program: Program, wants_async_leaves: bool, info: &crate::re
             // Errors between rounds can be transient (a literal still named by the
             // generic template); only the final check below reports them.
             tc = TypeChecker::new();
+            tc.no_os_threads = target == Target::Wasm;
             tc.check_program(&program);
         }
         let has_generic_fn = program.items.iter().any(|it| match &it.kind {
@@ -300,6 +304,7 @@ fn check_parsed(mut program: Program, wants_async_leaves: bool, info: &crate::re
         if changed_any || has_generic_fn {
             crate::mono::strip_generics(&mut program);
             tc = TypeChecker::new();
+            tc.no_os_threads = target == Target::Wasm;
             tc.final_pass = true;
             tc.check_program(&program);
             let mut e2: Vec<String> = tc.errors.iter().map(|e| e.to_string()).collect();
@@ -514,17 +519,84 @@ pub fn missing_tool_message(what: &str) -> String {
     }
 }
 
+/// The output directory must be usable (checked before the slow compilation): the nearest existing ancestor of `dir`
+/// (or `dir` itself) has to be a directory, never a file.
+pub fn check_out_dir(dir: &Path) -> Result<(), String> {
+    let mut cur: Option<&Path> = Some(dir);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() {
+            return Ok(());
+        }
+        match std::fs::metadata(p) {
+            Ok(m) if m.is_dir() => return Ok(()),
+            Ok(_) => {
+                return Err(if p == dir {
+                    format!("the output path {} exists and is a file, not a directory; `-o` names the directory that receives the module", dir.display())
+                } else {
+                    format!("cannot create the output directory {}: {} is a file, not a directory", dir.display(), p.display())
+                })
+            }
+            Err(_) => cur = p.parent(),
+        }
+    }
+    Ok(())
+}
+
+/// Creates `dir` (and its missing parents) and returns the directories that were created, outermost first.
+fn create_out_dir(dir: &Path) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut missing: Vec<std::path::PathBuf> = Vec::new();
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() || p.exists() {
+            break;
+        }
+        missing.push(p.to_path_buf());
+        cur = p.parent();
+    }
+    missing.reverse();
+    std::fs::create_dir_all(dir).map_err(|e| format!("could not create the output directory {}: {}", dir.display(), e))?;
+    Ok(missing)
+}
+
 /// Compiles `unit` for wasm32 and writes `<dir>/<name>.wasm`, `<name>.js`, `<name>.d.ts` and `package.json`.
+/// Everything is built in a temporary directory first and copied into `dir` at the very end: a build that fails leaves
+/// nothing behind in (or of) `dir`.
 pub fn build_wasm_unit(unit: Unit, dir: &Path, name: &str, opts: &Options) -> Result<(), Vec<String>> {
     let clang = find_clang().ok_or_else(|| vec![missing_tool_message("clang")])?;
     let wasm_ld = find_wasm_ld().ok_or_else(|| vec![missing_tool_message("wasm-ld")])?;
-    std::fs::create_dir_all(dir).map_err(|e| vec![format!("could not create {}: {}", dir.display(), e)])?;
+    check_out_dir(dir).map_err(|e| vec![e])?;
     static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let tmp = std::env::temp_dir().join(format!("mtnc-wasm-{}-{}", std::process::id(), COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
     std::fs::create_dir_all(&tmp).map_err(|e| vec![format!("could not create a temporary directory: {}", e)])?;
-    let result = build_wasm_in(unit, dir, name, opts, &clang, &wasm_ld, &tmp);
+    let result = build_wasm_in(unit, name, opts, &clang, &wasm_ld, &tmp).and_then(|()| publish_wasm(&tmp, dir, name));
     let _ = std::fs::remove_dir_all(&tmp);
     result
+}
+
+/// Copies the four finished files from the staging directory into the output directory.
+fn publish_wasm(tmp: &Path, dir: &Path, name: &str) -> Result<(), Vec<String>> {
+    let files = [format!("{}.wasm", name), format!("{}.js", name), format!("{}.d.ts", name), "package.json".to_string()];
+    let created = create_out_dir(dir).map_err(|e| vec![e])?;
+    let mut done: Vec<std::path::PathBuf> = Vec::new();
+    for f in &files {
+        let to = dir.join(f);
+        // copied under a private name and renamed: a build running at the same time in the same directory never
+        // sees (or leaves) a half-written file
+        let part = dir.join(format!(".{}.part{}", f, std::process::id()));
+        let r = std::fs::copy(tmp.join(f), &part).and_then(|_| std::fs::rename(&part, &to));
+        if let Err(e) = r {
+            let _ = std::fs::remove_file(&part);
+            for d in &done {
+                let _ = std::fs::remove_file(d);
+            }
+            for c in created.iter().rev() {
+                let _ = std::fs::remove_dir(c);
+            }
+            return Err(vec![format!("could not write {}: {}", to.display(), e)]);
+        }
+        done.push(to);
+    }
+    Ok(())
 }
 
 /// The wasm runtime has tasks, channels, locks, actors and async support (milestone M6). Only OS threads do not exist:
@@ -540,7 +612,7 @@ fn wasm_runtime_gate(m: &inkwell::module::Module) -> Option<String> {
     None
 }
 
-fn build_wasm_in(unit: Unit, dir: &Path, name: &str, opts: &Options, clang: &str, wasm_ld: &str, tmp: &Path) -> Result<(), Vec<String>> {
+fn build_wasm_in(unit: Unit, name: &str, opts: &Options, clang: &str, wasm_ld: &str, tmp: &Path) -> Result<(), Vec<String>> {
     let obj = tmp.join("program.o");
     let iface = with_module_iface(unit, opts, Target::Wasm, |m, tm, iface| {
         if let Some(msg) = wasm_runtime_gate(m) {
@@ -572,7 +644,7 @@ fn build_wasm_in(unit: Unit, dir: &Path, name: &str, opts: &Options, clang: &str
         Ok(o) => return Err(vec![format!("internal error: compiling the wasm runtime failed (`{}` exited with {}):\n{}", clang, o.status, String::from_utf8_lossy(&o.stderr).trim_end())]),
         Err(e) => return Err(vec![format!("could not run `{}`: {}", clang, e)]),
     }
-    let wasm = dir.join(format!("{}.wasm", name));
+    let wasm = tmp.join(format!("{}.wasm", name));
     let ld = Command::new(wasm_ld)
         .arg(&obj)
         .arg(&rt_obj)
@@ -589,7 +661,7 @@ fn build_wasm_in(unit: Unit, dir: &Path, name: &str, opts: &Options, clang: &str
         }
         Err(e) => return Err(vec![format!("could not run `{}`: {}", wasm_ld, e)]),
     }
-    let w = |file: String, text: String| std::fs::write(dir.join(&file), text).map_err(|e| vec![format!("could not write {}: {}", dir.join(&file).display(), e)]);
+    let w = |file: String, text: String| std::fs::write(tmp.join(&file), text).map_err(|e| vec![format!("could not write {}: {}", tmp.join(&file).display(), e)]);
     w(format!("{}.js", name), crate::wasmglue::js(name, &iface))?;
     w(format!("{}.d.ts", name), crate::wasmglue::dts(name, &iface))?;
     w("package.json".to_string(), crate::wasmglue::package_json())?;

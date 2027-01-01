@@ -69,7 +69,8 @@ fn cases() -> Vec<Case> {
 const SIZES: [usize; 4] = [8, 128, 129, 2048];
 
 fn is_gate(err: &str) -> bool {
-    err.starts_with("`thread::spawnOS` needs OS threads, which the wasm target does not have")
+    // since M8 (register 216) the message comes from the type check: `type error in `main`: `thread::spawnOS` needs ...`
+    err.contains("`thread::spawnOS` needs OS threads, which the wasm target does not have")
 }
 
 /// runs one program at one size in one mode; returns a description of the problem, if any
@@ -95,11 +96,7 @@ fn check(case: &Case, n: usize, wasm: bool, release: bool, scratch: &Path) -> Op
         }
     }
     if wasm && code == 1 && out.is_empty() && is_gate(&err) {
-        // the spawnOS gate: the module itself must still be valid
-        let o = mtnc().arg("build").arg(&f).args(["--target", "wasm", "--emit-ir"]).output().unwrap();
-        if !o.status.success() {
-            return Some(format!("{label}: gate, but the LLVM module does not verify: {}", String::from_utf8_lossy(&o.stderr)));
-        }
+        // the spawnOS refusal (a compile error before any code is generated; the module is never made)
         return None;
     }
     let want = match (&case.golden, &case.expected) {

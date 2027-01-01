@@ -113,3 +113,11 @@ jobs:
             echo "::error::hello.mtn printed unexpected output on the wasm target"
             exit 1
           fi
+          out="$(mktemp -d)"
+          cargo run --quiet -- build examples/wasm/calc --target wasm -o "$out"
+          product="$(CALC_JS="$out/calc.js" node -e 'import(process.env.CALC_JS).then(async (m) => { const c = await m.instantiate(); console.log(c.mul(6, 7)); })')"
+          echo "calc.mul(6, 7) = $product (expected 42)"
+          if [ "$product" != "42" ]; then
+            echo "::error::the exported function calc.mul returned an unexpected value"
+            exit 1
+          fi
