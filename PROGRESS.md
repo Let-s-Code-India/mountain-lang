@@ -32,7 +32,7 @@ Updated at the end of every phase per Document 25 §2.2, point 5.
 
 ## Current state at a glance (consolidated by the manager, 2026-11-16)
 
-**Phases 1–14 are 🟢 (real CI logs). Phase 15 (WebAssembly) is 🟡 DELIVERED as `final-15.zip`, waiting for the manager to read the real CI log (see its section; nothing in it is 🟢 before that). Phases 16–25 are ⚪ not started.** Latest confirmed CI run (Phase 14 final, 2026-12-10): **1437 tests passed, 0 failed, 1 ignored (the whole-program TSAN stress test, run by its own CI step), 0 warnings, 54 `test result:` lines; smoke tests green (`mtnc 1.0.0-dev (Phase 14 — modules and packages)`, `checked 12 package(s) and 131 file(s), 0 errors`, `Hello, Mountain!`, trading_app package example equals its golden file); valgrind steps green on 27 memory + 36 concurrency programs; TSAN runtime step 3/3 clean.** (Earlier text of this line, kept for history: **Phases 1–13 are 🟢 (real CI logs). Phases 14–25 are ⚪ not started.** Latest confirmed CI run (Phase 13 final, 2026-11-28): **1136 tests passed, 0 failed, 0 warnings, 43 `test result:` lines; smoke tests green (`mtnc 1.0.0-dev (Phase 13 — atomics, locks, channels, select)`, `checked 98 file(s), 0 er …)
+**Phases 1–15 are 🟢 (real CI logs). Phases 16–25 are ⚪ not started.** Latest confirmed CI run (Phase 15 final, 2027-01-01, confirmed by the manager 2027-01-02): **1595 tests passed, 0 failed, 1 ignored, 0 warnings, 63 `test result:` lines; banner `mtnc 1.0.0-dev (Phase 15 — WebAssembly target)`; `checked 14 package(s) and 133 file(s), 0 errors`; hello native and wasm, calc export check, trading_app golden all green; valgrind 27 memory + 36 concurrency clean; TSAN 3/3 and ASAN/UBSan clean.** (Earlier text of this line, kept for history: Phase 14 final, 2026-12-10: **1437 tests passed, 0 failed, 1 ignored (the whole-program TSAN stress test, run by its own CI step), 0 warnings, 54 `test result:` lines; smoke tests green (`mtnc 1.0.0-dev (Phase 14 — modules and packages)`, `checked 12 package(s) and 131 file(s), 0 errors`, `Hello, Mountain!`, trading_app package example equals its golden file); valgrind steps green on 27 memory + 36 concurrency programs; TSAN runtime step 3/3 clean.** (Earlier text of this line, kept for history: **Phases 1–13 are 🟢 (real CI logs). Phases 14–25 are ⚪ not started.** Latest confirmed CI run (Phase 13 final, 2026-11-28): **1136 tests passed, 0 failed, 0 warnings, 43 `test result:` lines; smoke tests green (`mtnc 1.0.0-dev (Phase 13 — atomics, locks, channels, select)`, `checked 98 file(s), 0 er …)
 
 | Phase | Status | Confirmed by (real CI) |
 |---|---|---|
@@ -50,7 +50,8 @@ Updated at the end of every phase per Document 25 §2.2, point 5.
 | 12 Closures, generators, async, concurrency | 🟢 | 660 (M0) / 713 (M1) / 754 (M2) / 800 (M3) / 857 (M4) / 922 (M5) / **937 (final)**; valgrind on 9 + 15 programs; 10,000-task load test green in CI |
 | 13 Language completions, atomics, locks, channels, select, lock-free | 🟢 | 959 (M0) / 986 (M1) / 1017 (M2) / 1066 (M3) / 1095 (M4) / 1115 (M5) / **1136 (final)**; valgrind 19 memory + 36 concurrency programs; TSAN step in CI 3/3 clean; stress 8 threads x 100,000 on stack and queue; ABA proof with negative control; 10,000-task and channel load tests green |
 | 14 Modules and packages | 🟢 | 1150 (M0) / 1182 (M1) / 1264 (M2) / 1304 (M3) / 1367 (M4) / 1397 (M5) / 1427 (M6) / **1437 (final)**; valgrind 27 memory + 36 concurrency; TSAN 3/3; 12 packages, 131 files; 20x reruns at 1 and 4 workers: 0 differences. Docs v18. |
-| 15–25 | ⚪ | — |
+| 15 WebAssembly target | 🟢 | 1474 (M0) / 1500 (M1) / 1517 (M2) / 1522 / 1532 (M3) / 1540 (M4) / 1547 (M5) / 1558 (M6) / 1569 (M7) / 1591 (M8) / **1595 (final)**; valgrind 27 + 36; TSAN 3/3; 14 packages, 133 files |
+| 16–25 | ⚪ | — |
 
 **Session practice (owner decision 2026-11-08):** one fresh chat per phase, and the previous phase's chat is deleted after the manager has approved that phase. The coding assistant keeps this file current while it works; the manager does one final consolidation per phase (this section and the two registers below). Per-phase work files (`WORKLOG_*.md`) are scratch notes: this file is the record.
 
@@ -3048,7 +3049,7 @@ Built: `src/toml.rs`, `src/semver.rs`, `src/package.rs`, hidden `mtnc __package 
 ### M0 summary
 Registers 79–82 above. Baseline measured before any change in this phase (real run in the sandbox): **1136 passed, 0 failed, 0 warnings, 46 `test result:` lines** (the CI log reported 43; the extra lines are the empty lib/doc/bin targets — only the passed/failed totals matter). After M0: **1150 passed, 0 failed, 1 ignored (as before), 0 warnings, 47 `test result:` lines** (`phase14_m0` has 14 tests; `phase13_m6::volatile_rejections` gained two cases and still passes); `mtnc check examples` -> 98 files, 0 errors.
 
-## Phase 15 — 🟡 DELIVERED as `final-15.zip` (WebAssembly target), waiting for the manager to read the CI log and mark 🟢. Work notes: `WORKLOG_15.md`
+## Phase 15 — 🟢 COMPLETE (final-15 confirmed by the manager on 2027-01-02 from the real CI log: 1595 tests, 0 failed, 0 warnings, 63 result lines; docs v28). Work notes: `WORKLOG_15.md`
 
 ### Milestone status
 | Milestone | State |
@@ -3064,7 +3065,7 @@ Registers 79–82 above. Baseline measured before any change in this phase (real
 | M6 concurrency on wasm (+ Task 0, register 204) | accepted by the manager (registers 204–208; CI 1558 passed); register 206 ruled: option (b), owner-approved 2026-12-29 (Doc 21 §9.9 rule 6) |
 | M7 `async` across the boundary (+ Task 0: registers 209–210) | accepted by the manager (registers 209–215; register 212 owner-approved, Doc 21 v27) |
 | M8 integration, CI, packages, README | accepted by the manager (registers 216–226; CI 1591 passed, 62 result lines) |
-| M9 final: banner, matrix, 20× rules, valgrind/TSAN, clean-room check, self-sufficient PROGRESS | delivered as `final-15.zip` (registers 227–235) — 🟡 for the manager |
+| M9 final: banner, matrix, 20× rules, valgrind/TSAN, clean-room check, self-sufficient PROGRESS | accepted by the manager 2027-01-02 (registers 227–235; real CI 1595 passed, 63 result lines) — 🟢 |
 
 ### M0 summary
 Built: `--target native|wasm` for `check`/`build`/`run` (strict flags; `--threads` → Phase 22), `src/target.rs` (the `#target` splice/drop pass, statement form, position rules), parser support for `export [async] fn`, `pub export fn`, `import "js"[:NAME] [async] fn …;` and the "layout or signature must not depend on the target" / "`#target` can only surround items or statements" errors, `src/wasmrules.rs` (export/import rules and boundary types), the "defined only under `#target(…)`" hint. Measured in the sandbox: see the report of the checkpoint (1474 passed, 0 failed, 1 ignored, 0 warnings after M0 = 1437 + 37 new tests in `tests/phase15_m0.rs`).
